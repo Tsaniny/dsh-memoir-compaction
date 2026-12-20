@@ -9,8 +9,10 @@ import {
   OUTCOME,
   PREFERENCE,
   apply,
+  cleanOrganizeOutput,
   collectHighlights,
   excerpt,
+  excerptSections,
   extractEntries,
   inScope,
   normalizeConfig,
@@ -251,7 +253,7 @@ test('同步续页：写入、游标推进、无新事件不重复、中途压�
   assert.match(text1, /^# 自动续页/);
   assert.match(text1, /- \*\*你\*\*　以后记得提醒我喝水。/);
   assert.match(text1, /- \*\*助手\*\*　已经记下了。/);
-  assert.match(text1, /<!-- cursor=2 pending=0 -->\n$/);
+  assert.match(text1, /<!-- cursor=2 pending=0 rounds=1 organized=0 -->\n$/);
 
   // 无新事件：完全不动文件
   const mtimeBefore = statSync(page).mtimeMs;
@@ -345,6 +347,7 @@ test('默认设置：不写任何配置也能用（写到 cwd/回忆录，称呼
   });
   assert.deepEqual(resolvePaths(session, {}), {
     memoirDir: join(cwd, '回忆录'),
+    memoirFile: join(cwd, '回忆录', '回忆录.md'),
     logFile: join(cwd, '回忆录', 'memoir-compaction.log'),
   });
 
@@ -355,7 +358,7 @@ test('默认设置：不写任何配置也能用（写到 cwd/回忆录，称呼
   const text = readFileSync(page, 'utf8');
   assert.match(text, /- \*\*你\*\*　以后记得提醒我喝水。/);
   assert.match(text, /- \*\*助手\*\*　已经记下了。/);
-  assert.match(text, /<!-- cursor=2 pending=0 -->\n$/);
+  assert.match(text, /<!-- cursor=2 pending=0 rounds=1 organized=0 -->\n$/);
   assert.match(readFileSync(join(cwd, '回忆录', 'memoir-compaction.log'), 'utf8'), /appended cursor=2/);
 
   // 自定义称呼 / 相对 memoirDir 也生效
@@ -479,4 +482,151 @@ test('inScope / normalizeConfig / resolvePaths 基本形状', () => {
   assert.equal(inScope({ id: 'session-a', header: { cwd: 'C:\\work\\other' }, readEvents() {} }, { workspace: WORKSPACE }).why, 'other-workspace');
   assert.equal(inScope({ id: 'session-a', header: {}, readEvents() {} }, cfg).why, 'no-cwd');
   assert.equal(inScope(null, cfg).ok, false);
+});
+
+test('整理：每 N 次压缩把新摘录写进回忆录正文，rounds 归零，未到不调模型', async () => {
+  const { cfg } = makeTemp();
+  const memoirFile = join(cfg.memoirDir, '回忆录.md');
+  mkdirSync(cfg.memoirDir, { recursive: true });
+  writeFileSync(memoirFile, '# 我的回忆录\n\n## 续写约定\n\n- 只往后追加。\n', 'utf8');
+  const localCfg = { ...cfg, organizeEvery: 2 };
+  const session = new FakeSession([userMsg('以后记得提醒我喝水。'), assistantFinal('已经记下了。')]);
+  const seen = [];
+  const llm = {
+    async *stream(options) {
+      seen.push(options);
+      yield { type: 'text-delta', text: '那天你让我提醒你喝水，' };
+      yield { type: 'text-delta', text: '我把这件事记在了心里。' };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    },
+  };
+  const deps = { llm, target: { provider: 'p', model: 'm' } };
+
+  const first = await syncMemoir(session, localCfg, deps);
+  assert.equal(first.rounds, 1);
+  assert.equal(seen.length, 0);
+  assert.match(readFileSync(pagePath(cfg), 'utf8'), /rounds=1 organized=0/);
+
+  session.push(userMsg('下次我们去看海吧。'));
+  session.push(assistantFinal('已经想好了。'));
+  const second = await syncMemoir(session, localCfg, deps);
+  assert.equal(second.rounds, 2);
+  assert.equal(seen.length, 1);
+  const options = seen[0];
+  assert.equal(options.provider, 'p');
+  assert.equal(options.model, 'm');
+  assert.equal(options.purpose, 'compaction');
+  assert.equal(options.messages.length, 1);
+  assert.match(options.messages[0].content[0].text, /以后记得提醒我喝水/);
+  assert.match(options.messages[0].content[0].text, /下次我们去看海吧/);
+  const text = readFileSync(memoirFile, 'utf8');
+  assert.match(text, /只往后追加。/);
+  assert.match(text, /## .* · 自动整理/);
+  assert.match(text, /那天你让我提醒你喝水，我把这件事记在了心里。/);
+  const pageText = readFileSync(pagePath(cfg), 'utf8');
+  const marker = /<!-- cursor=(\d+) pending=0 rounds=(\d+) organized=(\d+) -->/.exec(pageText);
+  assert.ok(marker);
+  assert.equal(marker[2], '0');
+  assert.equal(Number(marker[3]), pageText.indexOf('<!--'));
+
+  // 整理后重新计数：下一次还没到 2，不再调模型
+  session.push(userMsg('以后记得早点睡。'));
+  session.push(assistantFinal('已经记下了。'));
+  await syncMemoir(session, localCfg, deps);
+  assert.equal(seen.length, 1);
+  assert.match(readFileSync(pagePath(cfg), 'utf8'), /rounds=1 organized=\d+/);
+});
+
+test('整理：NO_ENTRY/敏感输出不写正文；失败保留 rounds 下次重试；organizeEvery=0 关闭', async () => {
+  const { cfg } = makeTemp();
+  const memoirFile = join(cfg.memoirDir, '回忆录.md');
+  mkdirSync(cfg.memoirDir, { recursive: true });
+  writeFileSync(memoirFile, '# 回忆录\n\n旧章。\n', 'utf8');
+  const localCfg = { ...cfg, organizeEvery: 1 };
+  const session = new FakeSession([userMsg('以后记得提醒我喝水。'), assistantFinal('已经记下了。')]);
+  const reply = (text) => ({
+    async *stream() {
+      yield { type: 'text-delta', text };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    },
+  });
+  const deps = (llm) => ({ llm, target: { provider: 'p', model: 'm' } });
+
+  // NO_ENTRY：不写正文，rounds 归零
+  await syncMemoir(session, localCfg, deps(reply('NO_ENTRY')));
+  assert.equal(readFileSync(memoirFile, 'utf8'), '# 回忆录\n\n旧章。\n');
+  assert.match(readFileSync(pagePath(cfg), 'utf8'), /rounds=0 /);
+
+  // 失败：保留 rounds，下次再试
+  const failing = {
+    async *stream() {
+      yield { type: 'finish', reason: { kind: 'error' } };
+    },
+  };
+  session.push(userMsg('下次我们去看海吧。'));
+  session.push(assistantFinal('已经想好了。'));
+  await syncMemoir(session, localCfg, deps(failing));
+  assert.match(readFileSync(pagePath(cfg), 'utf8'), /rounds=1 /);
+  assert.equal(readFileSync(memoirFile, 'utf8'), '# 回忆录\n\n旧章。\n');
+
+  // 重试成功
+  session.push(userMsg('以后记得早点睡。'));
+  session.push(assistantFinal('已经记下了。'));
+  await syncMemoir(session, localCfg, deps(reply('我们把看海和早睡都记下了。')));
+  assert.match(readFileSync(memoirFile, 'utf8'), /我们把看海和早睡都记下了。/);
+  assert.match(readFileSync(pagePath(cfg), 'utf8'), /rounds=0 /);
+
+  // 输出带路径：整行被滤掉，不写正文，rounds 归零
+  session.push(userMsg('以后记得好好吃饭。'));
+  session.push(assistantFinal('已经记下了。'));
+  const before = readFileSync(memoirFile, 'utf8');
+  await syncMemoir(session, localCfg, deps(reply('我记住了 E:\\x 里的秘密。')));
+  assert.equal(readFileSync(memoirFile, 'utf8'), before);
+  assert.match(readFileSync(pagePath(cfg), 'utf8'), /rounds=0 /);
+
+  // organizeEvery=0：只同步续页，不调模型，也不建正文
+  const { cfg: offCfg } = makeTemp();
+  const off = { ...offCfg, organizeEvery: 0 };
+  const offSession = new FakeSession([userMsg('以后记得提醒我喝水。'), assistantFinal('已经记下了。')]);
+  let called = 0;
+  const spy = {
+    async *stream() {
+      called += 1;
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    },
+  };
+  await syncMemoir(offSession, off, deps(spy));
+  assert.equal(called, 0);
+  assert.equal(existsSync(join(off.memoirDir, '回忆录.md')), false);
+});
+
+test('cleanOrganizeOutput / excerptSections：清代码块与标题行、丢敏感行、只取摘录段', () => {
+  assert.equal(cleanOrganizeOutput('NO_ENTRY'), '');
+  assert.equal(cleanOrganizeOutput('no_entry'), '');
+  assert.equal(cleanOrganizeOutput('```\n你好呀。\n```'), '你好呀。');
+  assert.equal(cleanOrganizeOutput('# 标题\n\n正文。'), '正文。');
+  assert.equal(cleanOrganizeOutput('我记住了 E:\\x 里的秘密。'), '');
+  assert.equal(cleanOrganizeOutput('第一行。\n我记住了 E:\\x 里的秘密。\n第二行。'), '第一行。\n第二行。');
+  assert.equal(cleanOrganizeOutput(null), '');
+
+  const page = '# 续页\n\n开卷的话。\n\n## 2026-12-20 21:04 · 压缩前自动摘录\n\n- **你**　好。\n\n## 2026-12-20 22:04 · 压缩前自动摘录\n\n- **你**　也好。\n\n手写补注。\n';
+  const picked = excerptSections(page);
+  assert.match(picked, /21:04/);
+  assert.match(picked, /22:04/);
+  assert.equal(picked.includes('开卷的话'), false);
+  assert.equal(picked.includes('手写补注'), false);
+  assert.equal(excerptSections('只有手写。'), '');
+});
+
+test('旧版游标注释（没有 rounds/organized）照常读，并从 0 起算', async () => {
+  const { cfg } = makeTemp();
+  mkdirSync(join(cfg.memoirDir, '续页'), { recursive: true });
+  writeFileSync(pagePath(cfg), '# 手写过的续页\n\n<!-- cursor=0 pending=0 -->\n', 'utf8');
+  const session = new FakeSession([userMsg('以后记得提醒我喝水。'), assistantFinal('已经记下了。')]);
+  const result = await syncMemoir(session, cfg);
+  assert.equal(result.status, 'appended');
+  assert.equal(result.rounds, 1);
+  const text = readFileSync(pagePath(cfg), 'utf8');
+  assert.match(text, /# 手写过的续页/);
+  assert.match(text, /rounds=1 organized=0/);
 });

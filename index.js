@@ -29,6 +29,8 @@ export const DEFAULTS = Object.freeze({
   workspace: '',
   /** 空 = `<会话 cwd>/回忆录`。 */
   memoirDir: '',
+  /** 回忆录正文；空 = `<memoirDir>/回忆录.md`。每 organizeEvery 次压缩会往末尾追加一节「自动整理」。 */
+  memoirFile: '',
   /** 空 = `<memoirDir>/memoir-compaction.log`。 */
   logFile: '',
   /** 续页里给两方用的称呼。 */
@@ -39,6 +41,10 @@ export const DEFAULTS = Object.freeze({
   maxMessageChars: 1800,
   minSentenceChars: 4,
   maxSentenceChars: 110,
+  /** 每多少次上下文压缩，整理一次续页里新攒下的摘录、写进回忆录正文；0 = 不整理。 */
+  organizeEvery: 10,
+  /** 整理调用（一次额外的小模型请求）的输出上限。 */
+  organizeMaxTokens: 900,
 });
 
 /** 偏好 / 约定类字眼：用户短句里有这些词的排前面。 */
@@ -66,6 +72,8 @@ const PRIVATE_PARTS = [
 export const PRIVATE = new RegExp(PRIVATE_PARTS.join('|'), 'i');
 
 const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/;
+/** 续页末尾的游标注释；rounds/organized 是 2026-12-20 加的可选字段，旧文件没有也照样读。 */
+const MARKER_RE = /<!-- cursor=(\d+) pending=([01])(?: rounds=(\d+))?(?: organized=(\d+))? -->\s*$/;
 
 /** 运行期对配置做一次宽松收敛：类型不对就用默认值。 */
 export function normalizeConfig(raw) {
@@ -81,6 +89,7 @@ export function normalizeConfig(raw) {
   return {
     workspace: str(r.workspace, DEFAULTS.workspace),
     memoirDir: str(r.memoirDir, DEFAULTS.memoirDir),
+    memoirFile: str(r.memoirFile, DEFAULTS.memoirFile),
     logFile: str(r.logFile, DEFAULTS.logFile),
     userLabel: label(r.userLabel, DEFAULTS.userLabel),
     assistantLabel: label(r.assistantLabel, DEFAULTS.assistantLabel),
@@ -89,6 +98,8 @@ export function normalizeConfig(raw) {
     maxMessageChars: num(r.maxMessageChars, DEFAULTS.maxMessageChars, 200, 5000),
     minSentenceChars: num(r.minSentenceChars, DEFAULTS.minSentenceChars, 1, 20),
     maxSentenceChars: num(r.maxSentenceChars, DEFAULTS.maxSentenceChars, 20, 300),
+    organizeEvery: num(r.organizeEvery, DEFAULTS.organizeEvery, 0, 100),
+    organizeMaxTokens: num(r.organizeMaxTokens, DEFAULTS.organizeMaxTokens, 200, 4000),
   };
 }
 
@@ -105,8 +116,9 @@ export function resolvePaths(session, rawConfig) {
   const base = resolve(cwd);
   const dirOf = (value) => (isAbsolute(value) ? resolve(value) : join(base, value));
   const memoirDir = cfg.memoirDir ? dirOf(cfg.memoirDir) : join(base, '回忆录');
+  const memoirFile = cfg.memoirFile ? dirOf(cfg.memoirFile) : join(memoirDir, '回忆录.md');
   const logFile = cfg.logFile ? dirOf(cfg.logFile) : join(memoirDir, 'memoir-compaction.log');
-  return { memoirDir, logFile };
+  return { memoirDir, memoirFile, logFile };
 }
 
 /** 只处理普通主会话；workspace 留空时不限工作区。 */
@@ -293,7 +305,7 @@ export async function updatePage(session, rawConfig) {
   mkdirSync(folder, { recursive: true });
   const pagePath = join(folder, `${sessionId}.md`);
   const old = existsSync(pagePath) ? readFileSync(pagePath, 'utf8') : '';
-  const marker = /<!-- cursor=(\d+) pending=([01]) -->\s*$/.exec(old);
+  const marker = MARKER_RE.exec(old);
   if (old.trim().length > 0 && !marker) {
     throw new Error('missing cursor marker; refusing to overwrite');
   }
@@ -301,46 +313,284 @@ export async function updatePage(session, rawConfig) {
   const end = Number(session.seq);
   if (!Number.isSafeInteger(end) || end < 0) throw new Error('invalid session seq');
   if (!Number.isSafeInteger(cursor) || cursor < 0 || cursor > end) throw new Error('cursor outside session');
-  if (cursor === end) return { status: 'no-new-events', cursor, end };
+  const oldRounds = marker && marker[3] !== undefined ? Number(marker[3]) : 0;
+  const organized = marker && marker[4] !== undefined ? Number(marker[4]) : 0;
+  if (cursor === end) {
+    return { status: 'no-new-events', cursor, end, rounds: oldRounds, organized, bodyLength: marker ? marker.index : 0 };
+  }
 
   const events = await session.readEvents(cursor, end);
   const entries = extractEntries(session, events, cfg);
   const outcome = collectHighlights(entries, marker ? marker[2] === '1' : false, cfg);
+  const rounds = oldRounds + 1;
   let body = marker ? old.slice(0, marker.index) : initialPage(sessionId);
   if (outcome.lines.length > 0) {
     body += `## ${formatLocalTime()} · 压缩前自动摘录\n\n`;
     body += outcome.lines.map(([role, text]) => `- **${role}**　${text}`).join('\n') + '\n\n';
   }
-  atomicWrite(pagePath, `${body}<!-- cursor=${end} pending=${outcome.pending ? 1 : 0} -->\n`);
+  atomicWrite(pagePath, `${body}<!-- cursor=${end} pending=${outcome.pending ? 1 : 0} rounds=${rounds} organized=${organized} -->\n`);
   return {
     status: outcome.lines.length > 0 ? 'appended' : 'cursor-advanced',
     cursor: end,
     end,
     lines: outcome.lines.length,
     pending: outcome.pending,
+    rounds,
+    organized,
+    bodyLength: body.length,
   };
 }
 
 const locks = new Map();
 
 /**
+ * 只取续页里由插件追加的「压缩前自动摘录」段落；标题、开卷页、手写补注都不算。
+ */
+export function excerptSections(text) {
+  if (typeof text !== 'string') return '';
+  return text
+    .split(/(?=^## )/m)
+    .filter((part) => /^## .*压缩前自动摘录/.test(part))
+    .map((part) => {
+      const lines = part.split('\n');
+      const heading = lines[0];
+      const bullets = lines.filter((line) => /^- /.test(line));
+      return [heading, '', ...bullets].join('\n');
+    })
+    .join('\n\n')
+    .trim();
+}
+
+/** 读回忆录正文结尾一段，只给整理模型参考语气。 */
+export function readMemoirTail(file, limit = 1800) {
+  try {
+    if (!existsSync(file)) return '';
+    const text = readFileSync(file, 'utf8');
+    return text.length > limit ? text.slice(-limit) : text;
+  } catch {
+    return '';
+  }
+}
+
+/** 整理用的提示词：只让模型从摘录里挑重要的事，写成第一人称正文。 */
+export function buildOrganizePrompt({ excerptText, memoirTail, assistantLabel }) {
+  return [
+    `你正在为「${assistantLabel}」整理回忆录。`,
+    '',
+    '下面「续页摘录」是最近几次上下文压缩前自动摘下的对话短句（可能缺上下文、有错字、不完整）；「正文结尾」是回忆录正文的最后一段，供你参考语气。',
+    '',
+    `请从续页摘录里挑出真正值得写进回忆录的事，用回忆录正文的第一人称（“我”就是${assistantLabel}）和相近的语气，写成可以直接追加到正文末尾的一小段文字。`,
+    '',
+    '要求：',
+    '- 只写 0–3 件真正重要的事：重要的约定、共同经历、关系里的转折、值得记住的话。琐碎的寒暄、技术细节、配置、路径不要写。',
+    '- 只能依据摘录和正文里已有的信息，不要编造细节；记不真切就少写或不写。',
+    '- 不要写标题、不要写序号，不要提“压缩”“摘录”“续页”，也不要说明这是自动生成的。',
+    '- 不要写密码、密钥、路径、网址、代码或配置数值等任何敏感或技术信息。',
+    '- 用摘录和正文主要使用的语言写（中文就写中文，英文就写英文）。',
+    '- 如果这几轮里没有值得进回忆录的事，只输出：NO_ENTRY',
+    '- 只输出要追加的正文本身，不要解释，不要用代码块。',
+    '',
+    '正文结尾（仅供语气参考，不要重复）：',
+    '<<<',
+    memoirTail || '（还没有正文）',
+    '>>>',
+    '',
+    '续页摘录：',
+    '<<<',
+    excerptText,
+    '>>>',
+    '',
+  ].join('\n');
+}
+
+/**
+ * 清洗整理模型的输出：去代码块/标题行，丢掉命中 PRIVATE 的行，限制长度。
+ * 返回空串表示这轮没有可写进正文的内容。
+ */
+export function cleanOrganizeOutput(raw, rawOptions) {
+  const o = normalizeConfig({ ...DEFAULTS, ...(rawOptions && typeof rawOptions === 'object' ? rawOptions : {}) });
+  if (typeof raw !== 'string') return '';
+  let text = raw.trim();
+  text = text.replace(/^```[a-zA-Z]*\s*\n?/, '').replace(/\n?```\s*$/, '').trim();
+  if (text.length === 0 || /^NO_ENTRY\b/i.test(text)) return '';
+  text = text
+    .split(/\r?\n/)
+    .map((line) => line.trimEnd())
+    .filter((line) => line.trim().length > 0 && !/^#{1,6}\s/.test(line.trim()))
+    .filter((line) => !PRIVATE.test(line))
+    .join('\n')
+    .trim();
+  if (text.length === 0) return '';
+  const max = Math.max(200, o.organizeMaxTokens * 4);
+  return text.length > max ? text.slice(0, max).trim() : text;
+}
+
+/** 在回忆录正文末尾追加一节；不改写旧章。 */
+function appendMemoirSection(memoirFile, text, now = new Date()) {
+  mkdirSync(dirname(memoirFile), { recursive: true });
+  const old = existsSync(memoirFile) ? readFileSync(memoirFile, 'utf8') : '';
+  const lead = old.length === 0 || old.endsWith('\n\n') ? '' : (old.endsWith('\n') ? '\n' : '\n\n');
+  const block = `${lead}---\n\n## ${formatLocalTime(now)} · 自动整理\n\n${text}\n`;
+  atomicWrite(memoirFile, `${old}${block}`);
+}
+
+/** 改写续页末尾的游标注释（整理成功后把 rounds 归零、记下已整理到的位置）。 */
+function markPage(pagePath, fields) {
+  const old = readFileSync(pagePath, 'utf8');
+  const m = MARKER_RE.exec(old);
+  if (!m) return false;
+  const body = old.slice(0, m.index);
+  atomicWrite(pagePath, `${body}<!-- cursor=${fields.cursor} pending=${fields.pending ? 1 : 0} rounds=${fields.rounds} organized=${fields.organized} -->\n`);
+  return true;
+}
+
+/** 从 compaction 隔离域里取 llm 服务（和压缩后端拿 llm 的方式一致）。 */
+function llmFromContext(ctx) {
+  try {
+    return typeof ctx?.get === 'function' ? (ctx.get('llm') ?? ctx.llm) : ctx?.llm;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 和 compaction-basic 一样解析摘要路由：配置优先，其次最近一次请求，最后 agent.options。 */
+export function resolveOrganizeTarget(engine, agent) {
+  const latest = agent?.session?.requestHeader?.()?.config;
+  const config = engine?.config;
+  const configured = typeof config?.summarizationProvider === 'string' && config.summarizationProvider.length > 0
+    ? { provider: config.summarizationProvider, model: config.summarizationModel }
+    : undefined;
+  const agentTarget = typeof agent?.options?.provider === 'string' && agent.options.provider.length > 0
+    && typeof agent?.options?.model === 'string' && agent.options.model.length > 0
+    ? { provider: agent.options.provider, model: agent.options.model }
+    : undefined;
+  const target = configured ?? latest ?? agentTarget;
+  if (!target || typeof target.provider !== 'string' || typeof target.model !== 'string') return undefined;
+  return { provider: target.provider, model: target.model };
+}
+
+/** 一次只读文本的小流式调用；复用压缩的路由与会话 id，不带工具。 */
+async function streamOrganize(llm, target, prompt, sessionId, maxTokens, signal) {
+  const chunks = [];
+  let finish;
+  const options = {
+    provider: target.provider,
+    model: target.model,
+    messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
+    maxTokens,
+    ...(typeof sessionId === 'string' ? { sessionId } : {}),
+    purpose: 'compaction',
+    ...(signal === undefined ? {} : { signal }),
+  };
+  for await (const chunk of llm.stream(options)) {
+    if (!chunk || typeof chunk !== 'object') continue;
+    if (chunk.type === 'text-delta' && typeof chunk.text === 'string') chunks.push(chunk.text);
+    else if (chunk.type === 'finish') finish = chunk.reason;
+  }
+  const kind = finish?.kind ?? 'stop';
+  if (kind === 'error' || kind === 'aborted') throw new Error(`organize stream ${kind}`);
+  if (kind === 'max-tokens') throw new Error('organize truncated at token cap');
+  return chunks.join('');
+}
+
+/** 同一进程里所有会话的整理串行执行，避免同时改写同一份回忆录正文。 */
+let organizeChain = Promise.resolve();
+
+/**
+ * 每 organizeEvery 次压缩后触发一次整理：把上次整理之后新攒下的摘录交给模型，
+ * 挑出重要的事写进回忆录正文；成功后把 rounds 归零并记下 organized 偏移。
+ * 失败只记日志、保留 rounds，下次压缩再试；绝不阻断压缩。
+ */
+async function organizeIfDue(session, cfg, paths, deps) {
+  const pagePath = join(paths.memoirDir, '续页', `${session.id}.md`);
+  const old = existsSync(pagePath) ? readFileSync(pagePath, 'utf8') : '';
+  const m = MARKER_RE.exec(old);
+  if (!m) return;
+  const cursor = Number(m[1]);
+  const pending = m[2] === '1';
+  const rounds = m[3] !== undefined ? Number(m[3]) : 0;
+  const organized = m[4] !== undefined ? Number(m[4]) : 0;
+  if (rounds < cfg.organizeEvery) return;
+  const body = old.slice(0, m.index);
+  const fresh = excerptSections(body.slice(organized));
+  const reset = () => markPage(pagePath, { cursor, pending, rounds: 0, organized: body.length });
+  if (fresh.length === 0) {
+    reset();
+    appendLog(paths.logFile, `${shortId(session.id)} organize: nothing-new rounds=${rounds}`);
+    return;
+  }
+  const llm = deps && deps.llm;
+  const target = deps && deps.target;
+  if (!llm || typeof llm.stream !== 'function' || !target) {
+    appendLog(paths.logFile, `${shortId(session.id)} organize: skipped no-llm rounds=${rounds}`);
+    return;
+  }
+  const job = organizeChain.then(async () => {
+    const prompt = buildOrganizePrompt({
+      excerptText: fresh.slice(-6000),
+      memoirTail: readMemoirTail(cfg.memoirFile, 1800),
+      assistantLabel: cfg.assistantLabel,
+    });
+    const raw = await streamOrganize(llm, target, prompt, session.id, cfg.organizeMaxTokens, deps.signal);
+    const text = cleanOrganizeOutput(raw, cfg);
+    if (!text) {
+      reset();
+      appendLog(paths.logFile, `${shortId(session.id)} organize: no-entry rounds=${rounds}`);
+      return;
+    }
+    appendMemoirSection(cfg.memoirFile, text);
+    reset();
+    appendLog(paths.logFile, `${shortId(session.id)} organize: written rounds=${rounds} chars=${text.length}`);
+  });
+  organizeChain = job.catch(() => {});
+  try {
+    await job;
+  } catch (error) {
+    const name = error instanceof Error ? error.name : 'Error';
+    const message = error instanceof Error ? error.message : String(error);
+    appendLog(paths.logFile, `${shortId(session.id)} organize error ${name}: ${message.slice(0, 240)}`);
+  }
+}
+
+/**
  * 对一份会话做一次同步。永不抛出：异常只写进插件日志；返回状态对象。
  * 同一会话同时触发时共用同一个 Promise。
  */
-export async function syncMemoir(session, rawConfig) {
+export async function syncMemoir(session, rawConfig, deps = {}) {
   const cfg = normalizeConfig(rawConfig);
   const scope = inScope(session, cfg);
   if (!scope.ok) return { status: 'skipped', why: scope.why };
   const sessionId = session.id;
-  if (locks.has(sessionId)) return locks.get(sessionId);
   const paths = resolvePaths(session, cfg);
+  const resolved = { ...cfg, memoirDir: paths.memoirDir, memoirFile: paths.memoirFile, logFile: paths.logFile };
+  if (locks.has(sessionId)) {
+    const pendingRun = locks.get(sessionId);
+    // 事件兜底先到、summarize 钩子后到：等前一次同步完，再用带 llm 的 deps 补做整理。
+    if (deps && deps.llm) {
+      return pendingRun.then(async (result) => {
+        try {
+          if (resolved.organizeEvery > 0) await organizeIfDue(session, resolved, paths, deps);
+        } catch { /* 整理失败不影响压缩 */ }
+        return result;
+      });
+    }
+    return pendingRun;
+  }
   const run = (async () => {
     try {
-      const result = await updatePage(session, { ...cfg, memoirDir: paths.memoirDir });
+      const result = await updatePage(session, resolved);
       const detail = result.status === 'no-new-events'
-        ? `no-new-events cursor=${result.cursor}`
-        : `${result.status} cursor=${result.cursor} end=${result.end} lines=${result.lines} pending=${result.pending ? 1 : 0}`;
+        ? `no-new-events cursor=${result.cursor} rounds=${result.rounds}`
+        : `${result.status} cursor=${result.cursor} end=${result.end} lines=${result.lines} pending=${result.pending ? 1 : 0} rounds=${result.rounds}`;
       appendLog(paths.logFile, `${shortId(sessionId)} ${detail}`);
+      if (resolved.organizeEvery > 0 && result.rounds >= resolved.organizeEvery) {
+        try {
+          await organizeIfDue(session, resolved, paths, deps);
+        } catch (error) {
+          const name = error instanceof Error ? error.name : 'Error';
+          appendLog(paths.logFile, `${shortId(sessionId)} organize error ${name}`);
+        }
+      }
       return result;
     } catch (error) {
       const name = error instanceof Error ? error.name : 'Error';
@@ -386,7 +636,13 @@ export function apply(ctx, rawConfig = {}) {
         const wrapped = async function summarize(input, agent, signal) {
           try {
             const session = agent && agent.session;
-            if (session) await syncMemoir(session, cfg);
+            if (session) {
+              await syncMemoir(session, cfg, {
+                llm: llmFromContext(engine.ctx) ?? llmFromContext(scoped),
+                target: resolveOrganizeTarget(engine, agent),
+                signal,
+              });
+            }
           } catch (error) {
             const name = error instanceof Error ? error.name : 'Error';
             appendLog(cfg.logFile, `hook error ${name}`);

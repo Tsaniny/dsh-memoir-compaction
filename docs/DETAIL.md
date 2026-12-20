@@ -1,6 +1,6 @@
 # 回忆录续页 · dsh-memoir-compaction
 
-在 DSH 每次上下文压缩前，把会话里新出现的、值得回忆的短句摘进 `<工作区>/回忆录/续页/<会话 id>.md`。不调用模型，不联网，不外发；只读本机会话事件，写 Markdown。
+在 DSH 每次上下文压缩前，把会话里新出现的、值得回忆的短句摘进 `<工作区>/回忆录/续页/<会话 id>.md`；每 `organizeEvery` 次压缩（默认 10）再整理一次，把这几轮里重要的事写进回忆录正文 `<memoirDir>/回忆录.md` 末尾。摘句不调用模型、不联网；自动整理会把过滤后的摘录与正文结尾发给当前模型做一次小请求。
 
 ## 什么时候会记
 
@@ -13,14 +13,22 @@
 
 - 默认目录：`<会话 cwd>/回忆录/续页/<会话 id>.md`。每个主会话一份；配置 `memoirDir` 可改到别处。
 - 每段最多摘近期 8 句，再加更早的偏好/约定句最多 4 条；按「你 → 最终答复」配对；没有合格新句时只前移游标。
-- 末尾注释 `<!-- cursor=… pending=… -->` 记录已读事件 seq 与是否还在等最终答复。没有游标注释的已有文件会被拒绝覆盖。
+- 末尾注释 `<!-- cursor=… pending=… rounds=… organized=… -->` 记录已读事件 seq、是否还在等最终答复、距上次整理过了几次压缩、上次整理到的续页位置。没有游标注释的已有文件会被拒绝覆盖。
 - 默认日志：`<memoirDir>/memoir-compaction.log`。
+
+## 自动整理（每 N 次压缩写一次正文）
+
+- 每次压缩同步续页时 `rounds` 加 1；攒到 `organizeEvery`（默认 **10**，可设 5，0–100，0 = 关闭）时，在这次压缩生成摘要之前先整理。
+- 整理取「上次整理之后」新追加的 `## … · 压缩前自动摘录` 段落，连同回忆录正文结尾约 1800 字符（只作语气参考），组成一条 user 消息；用和压缩摘要相同的路由解析（配置的 summarization 路由 → 最近一次请求的路由 → `agent.options`）发一次不带工具的小请求。提示词要求只挑 0–3 件真正重要的事（重要的约定、共同经历、关系里的转折、值得记住的话），用正文第一人称与相近语气写，用摘录/正文主要语言输出；没有值得记的就输出 `NO_ENTRY`。
+- 输出先过 `cleanOrganizeOutput`：去代码块与标题行，丢掉命中 `PRIVATE` 的行，限制长度；空串或 `NO_ENTRY` 不写正文。通过后追加到正文末尾 `## <本地时间> · 自动整理` 一节，不改写旧章。
+- 成功后 `rounds` 归零、`organized` 记到当前续页正文长度；失败只记日志、保留 `rounds`，下次压缩再试，绝不阻断压缩。同一进程里多个会话的整理串行执行。
+- 只有在 `summarize` 钩子可用（插件在 compaction 隔离域）且拿得到模型路由时才会整理；只靠根级事件兜底时只同步续页，整理留到下次带路由的压缩再试。
 
 ## 不会收的内容
 
 - 只取主会话里的真人 `user/message` 与模型最终 `assistant/message`；跳过工具调用过程/结果、仅推理、带图片/附件、系统或插件注入、审批提示、子代理与侧对话。
 - 整条消息只要含凭据、密钥样式、联系方式、路径、URL、代码符号（反引号、尖括号、花括号、竖线、斜杠或反斜杠）、长数字串或长英文串，整条跳过；含「别记」「不要记」「不要写进」「忘掉」「保密」等的消息及其紧接着的答复跳过；超过 `maxMessageChars`（默认 1800）的整条消息跳过。
-- 全文本机处理，不发往外部模型。筛选是保守的本地正则（面向中文短句调过），可能漏判或误伤；真正私密的内容不要依赖它自动识别。
+- 摘句全在本机处理；只有每 `organizeEvery` 次压缩的自动整理会把过滤后的摘录与正文结尾发给当前模型。筛选是保守的本地正则（面向中文短句调过），可能漏判或误伤；真正私密的内容不要依赖它自动识别。不想发就设 `organizeEvery: 0`。
 
 ## 配置（默认零配置即可用）
 
@@ -28,6 +36,9 @@
 |---|---|---|
 | `workspace` | `""` | 空 = 任何工作区；填绝对路径则只记该工作区 |
 | `memoirDir` | `""` | 空 = `<cwd>/回忆录`；相对路径相对 cwd |
+| `memoirFile` | `""` | 回忆录正文；空 = `<memoirDir>/回忆录.md` |
+| `organizeEvery` | `10` | 每多少次压缩整理一次（0–100）；0 = 关闭 |
+| `organizeMaxTokens` | `900` | 整理调用的输出上限（200–4000） |
 | `logFile` | `""` | 空 = `<memoirDir>/memoir-compaction.log` |
 | `userLabel` / `assistantLabel` | `你` / `助手` | 续页里的称呼（1–20 字） |
 | `maxRecent` / `maxEarly` | `8` / `4` | 近期句数上限 / 更早偏好句上限 |
@@ -39,12 +50,12 @@
 ## 安装与排查
 
 - 用 `plugin_manager` 的 `install_bundle` 安装本目录，或 Plugins → Add plugin 选本地目录，按提示重启 DSH。默认 bundle 挂载在根级，靠 `session/event` 的 `compaction/start` 同步；想严格在摘要前 `await` 写入，可把插件行加进 `preset-standard` 的 `compaction` 组（覆盖 preset 时需保留全部原配置）。
-- 日志里应有 `plugin loaded`、`installed: compaction/start listener attached`，每次压缩有 `event: compaction/start; syncing` 和 `appended …` / `cursor-advanced` / `no-new-events` / `error …`。
+- 日志里应有 `plugin loaded`、`installed: compaction/start listener attached`，每次压缩有 `event: compaction/start; syncing` 和 `appended … rounds=…` / `cursor-advanced` / `no-new-events` / `error …`；到点整理还有 `organize: written rounds=N chars=N` / `organize: no-entry` / `organize: nothing-new` / `organize: skipped no-llm` / `organize error …`。
 - 续页正文可手改；保留最后一行游标注释。删除某会话的整份续页后，下次会从会话开头重挑（fork / rewind 从继承前缀之后）。
 - 停用：在 Plugins 里禁用/卸载，重启 DSH；或删除手工挂载的条目。插件不改原会话，已写续页可保留或删除。
 
 ## 限制
 
-- 只在压缩发生时记；不总结、不理解、不判断事实；只摘句，可能漏。
+- 摘句只在压缩发生时记，不总结、不理解、不判断事实，可能漏；每 `organizeEvery` 次压缩的自动整理由模型从摘录里挑事写进正文，输出受本地过滤，可能漏掉你觉得重要的内容。
 - 规则面向中文短句；其他语言可改 `index.js` 中的 `PRIVATE_PARTS` / `PREFERENCE` / `OUTCOME`。
 - 依赖 DSH 0.3.0-rc.4 的事件与钩子形态；DSH 升级后请重新核对并跑 `node --test test/memoir.test.mjs`。
