@@ -397,6 +397,7 @@ test('summarize 钩子：先同步再调用原方法；重装不重复包；失�
   const handlers = new Map();
   const ctx = {
     inject(deps, cb) {
+      if (deps[0] === 'llm') return; // 这个测试只走 summarize 钩子
       assert.deepEqual(deps, ['compaction']);
       cb({ compaction: engine });
     },
@@ -448,7 +449,7 @@ test('summarize 钩子：先同步再调用原方法；重装不重复包；失�
     },
   };
   const ctx2 = {
-    inject(deps, cb) { cb({ compaction: engine2 }); },
+    inject(deps, cb) { if (deps[0] === 'llm') return; cb({ compaction: engine2 }); },
     on() {},
   };
   apply(ctx2, sadCfg);
@@ -717,6 +718,44 @@ test('事件兜底带 llm 与路由：手动 /compact 绕过 summarize 钩子时
   assert.equal(seen[0].provider, 'p2');
   assert.equal(seen[0].model, 'm2');
   assert.match(readFileSync(memoirFile, 'utf8'), /这次压缩值得记/);
+  assert.match(readFileSync(pagePath(cfg), 'utf8'), /rounds=0 organized=\d+/);
+  assert.equal(readFileSync(cfg.logFile, 'utf8').includes('deps missing'), false);
+});
+
+test('根级实例：apply 时 llm 还没就绪、inject 也不回调，事件到来时实时取 llm 仍能整理', async () => {
+  const { cfg } = makeTemp();
+  const memoirFile = join(cfg.memoirDir, '回忆录.md');
+  mkdirSync(cfg.memoirDir, { recursive: true });
+  writeFileSync(memoirFile, '# 回忆录\n\n旧章。\n', 'utf8');
+  const localCfg = { ...cfg, organizeEvery: 1 };
+  const seen = [];
+  const llm = {
+    async *stream(options) {
+      seen.push(options);
+      yield { type: 'text-delta', text: '根级兜底也值得记。' };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    },
+  };
+  const engine = { config: {}, summarize: async () => 'original' };
+  const handlers = new Map();
+  let ready = false;
+  const ctx = {
+    get(name) { return ready && name === 'llm' ? llm : undefined; },
+    inject(deps, cb) {
+      // 根域看不到 compaction；llm 的 inject 在 apply 时也没就绪，之后不会自动回调。
+      if (deps[0] === 'compaction' || !ready) return;
+      cb({ get: (n) => (n === 'llm' ? llm : undefined), llm });
+    },
+    on(name, fn) { handlers.set(name, fn); },
+  };
+  apply(ctx, localCfg);
+  ready = true;
+  const session = new FakeSession([userMsg('以后记得提醒我喝水。'), assistantFinal('已经记下了。')]);
+  session.requestHeader = () => ({ config: { provider: 'p', model: 'm' } });
+  handlers.get('session/event')(session, { type: 'compaction/start' });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(seen.length, 1);
+  assert.match(readFileSync(memoirFile, 'utf8'), /根级兜底也值得记/);
   assert.match(readFileSync(pagePath(cfg), 'utf8'), /rounds=0 organized=\d+/);
   assert.equal(readFileSync(cfg.logFile, 'utf8').includes('deps missing'), false);
 });

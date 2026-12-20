@@ -50,7 +50,8 @@
 ## 安装与排查
 
 - 用 `plugin_manager` 的 `install_bundle` 安装本目录，或 Plugins → Add plugin 选本地目录，按提示重启 DSH。默认 bundle 挂载在根级，靠 `session/event` 的 `compaction/start` 同步；想严格在摘要前 `await` 写入，可把插件行加进 `preset-standard` 的 `compaction` 组（覆盖 preset 时需保留全部原配置）。
-- 日志里应有 `plugin loaded`、`installed: compaction/start listener attached`，每次压缩有 `event: compaction/start; syncing` 和 `appended … rounds=…` / `cursor-advanced` / `no-new-events` / `error …`；到点整理还有 `organize: written rounds=N chars=N` / `organize: no-entry` / `organize: nothing-new` / `organize: skipped no-llm` / `organize error …`；事件兜底缺 llm 或路由时会记一行 `event: organize deps missing llm=yes/no target=yes/no`。
+- 日志里应有 `plugin loaded`、`installed: compaction/start listener attached`，每次压缩有 `event: compaction/start; syncing` 和 `appended … rounds=…` / `cursor-advanced` / `no-new-events` / `error …`；到点整理还有 `organize: written rounds=N chars=N` / `organize: no-entry` / `organize: nothing-new` / `organize: skipped no-llm` / `organize error …`；事件兜底缺 llm 或路由时会记一行 `event: organize deps missing llm=yes/no target=yes/no engine=yes/no`（`engine=no` 是没有 compaction 服务的根级实例）。
+- 1.1.2（根级 llm 就绪时机）：根级实例 apply 时 `llm` 服务往往还没 ACTIVE（Cordis 的 `ctx.get('llm')` 默认只认已激活的服务），而根域里看不到 `compaction`、`inject(['compaction'])` 不会回调，所以它缓存下来的 `serviceLlm` 一直是 undefined（日志 `deps missing llm=no target=yes engine=no`）；compaction 隔离域里的实例则能通过 `inject(['compaction'])` 拿到 llm，收到同一个 `compaction/start` 后等前一次同步结束，再用带 llm 的 deps 补做整理。现在根级实例另等 `ctx.inject(['llm'])`（成功记 `installed: llm service bound`），并在 `compaction/start` 到来时实时 `ctx.get('llm')` 兜底。
 - 续页正文可手改；保留最后一行游标注释。删除某会话的整份续页后，下次会从会话开头重挑（fork / rewind 从继承前缀之后）。
 - 停用：在 Plugins 里禁用/卸载，重启 DSH；或删除手工挂载的条目。插件不改原会话，已写续页可保留或删除。
 

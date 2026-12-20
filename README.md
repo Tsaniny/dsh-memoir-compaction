@@ -141,7 +141,7 @@ DSH 压缩上下文时，旧对话会被摘要替换。这个插件在压缩发�
 - 默认日志：`<工作区>/回忆录/memoir-compaction.log`（或你配置的 `logFile`）。
 - 加载成功会有 `plugin loaded; waiting for compaction service` 与 `installed: compaction/start listener attached`；进入 compaction 隔离域时还会有 `installed: summarize hook attached`。
 - 每次压缩应有一行：`event: compaction/start; syncing`，随后是 `appended cursor=… lines=… pending=… rounds=…`、`cursor-advanced`、`no-new-events` 或 `error …`。
-- 到点整理时还有：`organize: written rounds=N chars=N`、`organize: no-entry`、`organize: nothing-new`、`organize: skipped no-llm` 或 `organize error …`。若事件兜底拿不到 llm 或路由，会多一行 `event: organize deps missing llm=yes/no target=yes/no` 便于定位。
+- 到点整理时还有：`organize: written rounds=N chars=N`、`organize: no-entry`、`organize: nothing-new`、`organize: skipped no-llm` 或 `organize error …`。若事件兜底拿不到 llm 或路由，会多一行 `event: organize deps missing llm=yes/no target=yes/no engine=yes/no` 便于定位（`engine=no` 是没有 compaction 服务的根级实例）。加载时看到 `installed: llm service bound` 说明根级实例也拿到了 llm；1.1.2 起它在 `compaction/start` 到来时还会实时再取一次。
 - 没有日志：先确认插件已安装并在 Plugins 里启用，然后重启 DSH。
 - `no-new-events` / `cursor-advanced`：没有新事件或没有合格短句，属正常。
 - `error`：看具体错误；常见是 `memoirDir` 被一个普通文件占住或文件无写权限。

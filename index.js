@@ -631,6 +631,23 @@ export function apply(ctx, rawConfig = {}) {
   let engineRef;
   let serviceLlm = llmFromContext(ctx);
 
+  // 根级实例 apply 时 llm 往往还没 ACTIVE（ctx.get 默认只认已激活的服务），
+  // 而根域里看不到 compaction、inject(['compaction']) 不会回调；所以单独等 llm 就绪。
+  try {
+    ctx.inject(['llm'], (scoped) => {
+      const live = llmFromContext(scoped);
+      if (live) {
+        serviceLlm = live;
+        appendLog(cfg.logFile, 'installed: llm service bound');
+      } else {
+        appendLog(cfg.logFile, 'inject: llm service unavailable');
+      }
+    });
+  } catch (error) {
+    const name = error instanceof Error ? error.name : 'Error';
+    appendLog(cfg.logFile, `inject llm registration failed ${name}`);
+  }
+
   try {
     ctx.inject(['compaction'], (scoped) => {
       try {
@@ -678,10 +695,12 @@ export function apply(ctx, rawConfig = {}) {
         if (!event || event.type !== 'compaction/start') return;
         logForSession(session, cfg, 'event: compaction/start; syncing');
         const target = resolveOrganizeTarget(engineRef, session);
-        if (!serviceLlm || !target) {
-          logForSession(session, cfg, `event: organize deps missing llm=${serviceLlm ? 'yes' : 'no'} target=${target ? 'yes' : 'no'}`);
+        // 根级实例 apply 时 llm 可能还没 ACTIVE；事件到来时再实时取一次（此时压缩正在用 llm，必然就绪）。
+        const llm = serviceLlm ?? llmFromContext(ctx);
+        if (!llm || !target) {
+          logForSession(session, cfg, `event: organize deps missing llm=${llm ? 'yes' : 'no'} target=${target ? 'yes' : 'no'} engine=${engineRef ? 'yes' : 'no'}`);
         }
-        void syncMemoir(session, cfg, { llm: serviceLlm, target });
+        void syncMemoir(session, cfg, { llm, target });
       } catch {
         /* 兜底监听自身绝不抛错 */
       }
