@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Memoir margin notes",
-    "description": "Appends fresh conversational snippets to memoir margin notes before context compaction. Local rules only; nothing leaves your machine.",
+    "description": "Local extraction. By default, every 10 compactions the selected model receives the filtered snippets and full memoir for curation. Set organizeEvery to 0 for local extraction only.",
     "detail": "docs/DETAIL.md"
   }
 }

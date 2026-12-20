@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "回忆录续页",
-    "description": "在上下文压缩前，把会话里新出现的短句自动摘到回忆录续页；本地规则筛选，不外发。",
+    "description": "本地摘句。默认每 10 次压缩将筛选后的摘句和回忆录正文全文交给所选模型整理。将 organizeEvery 设为 0 可关闭模型整理。",
     "detail": "docs/DETAIL.md"
   }
 }
