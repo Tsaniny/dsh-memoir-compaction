@@ -630,3 +630,57 @@ test('旧版游标注释（没有 rounds/organized）照常读，并从 0 起算
   assert.match(text, /# 手写过的续页/);
   assert.match(text, /rounds=1 organized=0/);
 });
+test('整理：十轮摘录与正文全文都进 prompt，不截断；件数不设上限', async () => {
+  const { cfg } = makeTemp();
+  const memoirFile = join(cfg.memoirDir, '回忆录.md');
+  mkdirSync(cfg.memoirDir, { recursive: true });
+  writeFileSync(memoirFile, `# 回忆录\n\n## 很旧的章节\n\n正文开头标记。\n\n${'记'.repeat(3000)}\n`, 'utf8');
+  const localCfg = { ...cfg, organizeEvery: 1 };
+  const session = new FakeSession([userMsg('以后记得提醒我喝水。'), assistantFinal('已经记下了。')]);
+  const seen = [];
+  const llm = {
+    async *stream(options) {
+      seen.push(options);
+      yield { type: 'text-delta', text: '正文。' };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    },
+  };
+  await syncMemoir(session, localCfg, { llm, target: { provider: 'p', model: 'm' } });
+  assert.equal(seen.length, 1);
+  const prompt = seen[0].messages[0].content[0].text;
+  assert.match(prompt, /以后记得提醒我喝水/);
+  assert.match(prompt, /正文开头标记/);
+  assert.match(prompt, /记{3000}/);
+  assert.match(prompt, /不设件数上限/);
+  assert.equal(prompt.includes('0–3'), false);
+});
+
+test('整理：新攒下的摘录全部进 prompt，不按字数截断，成功后 rounds 归零', async () => {
+  const { cfg } = makeTemp();
+  mkdirSync(join(cfg.memoirDir, '续页'), { recursive: true });
+  const page = [
+    '# 自动续页', '',
+    '## 2026-12-20 21:04 · 压缩前自动摘录', '',
+    '- **你**　第一轮的话。', '',
+    '## 2026-12-20 21:14 · 压缩前自动摘录', '',
+    `- **你**　${'我'.repeat(7000)}`, '',
+    '<!-- cursor=0 pending=0 rounds=1 organized=0 -->', '',
+  ].join('\n');
+  writeFileSync(pagePath(cfg), page, 'utf8');
+  const session = new FakeSession([userMsg('以后记得提醒我喝水。'), assistantFinal('已经记下了。')]);
+  const localCfg = { ...cfg, organizeEvery: 2 };
+  const seen = [];
+  const llm = {
+    async *stream(options) {
+      seen.push(options);
+      yield { type: 'text-delta', text: '正文。' };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    },
+  };
+  await syncMemoir(session, localCfg, { llm, target: { provider: 'p', model: 'm' } });
+  assert.equal(seen.length, 1);
+  const prompt = seen[0].messages[0].content[0].text;
+  assert.match(prompt, /第一轮的话/);
+  assert.match(prompt, /我{7000}/);
+  assert.match(readFileSync(pagePath(cfg), 'utf8'), /rounds=0 organized=\d+/);
+});

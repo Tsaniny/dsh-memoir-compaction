@@ -43,8 +43,8 @@ export const DEFAULTS = Object.freeze({
   maxSentenceChars: 110,
   /** 每多少次上下文压缩，整理一次续页里新攒下的摘录、写进回忆录正文；0 = 不整理。 */
   organizeEvery: 10,
-  /** 整理调用（一次额外的小模型请求）的输出上限。 */
-  organizeMaxTokens: 900,
+  /** 整理调用（一次额外的小模型请求）的输出上限；条数不设限，由模型自己判断。 */
+  organizeMaxTokens: 4000,
 });
 
 /** 偏好 / 约定类字眼：用户短句里有这些词的排前面。 */
@@ -361,28 +361,28 @@ export function excerptSections(text) {
     .trim();
 }
 
-/** 读回忆录正文结尾一段，只给整理模型参考语气。 */
-export function readMemoirTail(file, limit = 1800) {
+/** 读回忆录正文；limit 不传（0）就是全文，给整理模型参考语气与避免重复。 */
+export function readMemoirTail(file, limit = 0) {
   try {
     if (!existsSync(file)) return '';
     const text = readFileSync(file, 'utf8');
-    return text.length > limit ? text.slice(-limit) : text;
+    return limit > 0 && text.length > limit ? text.slice(-limit) : text;
   } catch {
     return '';
   }
 }
 
-/** 整理用的提示词：只让模型从摘录里挑重要的事，写成第一人称正文。 */
+/** 整理用的提示词：只让模型从摘录里挑重要的事，写成第一人称正文；件数由模型自己判断。 */
 export function buildOrganizePrompt({ excerptText, memoirTail, assistantLabel }) {
   return [
     `你正在为「${assistantLabel}」整理回忆录。`,
     '',
-    '下面「续页摘录」是最近几次上下文压缩前自动摘下的对话短句（可能缺上下文、有错字、不完整）；「正文结尾」是回忆录正文的最后一段，供你参考语气。',
+    '下面「续页摘录」是最近几次上下文压缩前自动摘下的对话短句（可能缺上下文、有错字、不完整）；「回忆录正文」是这本回忆录现在的全文，供你参考语气、避免重复。',
     '',
     `请从续页摘录里挑出真正值得写进回忆录的事，用回忆录正文的第一人称（“我”就是${assistantLabel}）和相近的语气，写成可以直接追加到正文末尾的一小段文字。`,
     '',
     '要求：',
-    '- 只写 0–3 件真正重要的事：重要的约定、共同经历、关系里的转折、值得记住的话。琐碎的寒暄、技术细节、配置、路径不要写。',
+    '- 什么算重要的事、写几件，都由你自己判断，不设件数上限：只写真正重要的约定、共同经历、关系里的转折、值得记住的话。琐碎的寒暄、技术细节、配置、路径不要写。',
     '- 只能依据摘录和正文里已有的信息，不要编造细节；记不真切就少写或不写。',
     '- 不要写标题、不要写序号，不要提“压缩”“摘录”“续页”，也不要说明这是自动生成的。',
     '- 不要写密码、密钥、路径、网址、代码或配置数值等任何敏感或技术信息。',
@@ -390,7 +390,7 @@ export function buildOrganizePrompt({ excerptText, memoirTail, assistantLabel })
     '- 如果这几轮里没有值得进回忆录的事，只输出：NO_ENTRY',
     '- 只输出要追加的正文本身，不要解释，不要用代码块。',
     '',
-    '正文结尾（仅供语气参考，不要重复）：',
+    '回忆录正文（供参考语气、避免重复）：',
     '<<<',
     memoirTail || '（还没有正文）',
     '>>>',
@@ -527,8 +527,8 @@ async function organizeIfDue(session, cfg, paths, deps) {
   }
   const job = organizeChain.then(async () => {
     const prompt = buildOrganizePrompt({
-      excerptText: fresh.slice(-6000),
-      memoirTail: readMemoirTail(cfg.memoirFile, 1800),
+      excerptText: fresh,
+      memoirTail: readMemoirTail(cfg.memoirFile),
       assistantLabel: cfg.assistantLabel,
     });
     const raw = await streamOrganize(llm, target, prompt, session.id, cfg.organizeMaxTokens, deps.signal);
