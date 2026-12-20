@@ -18,6 +18,8 @@ When a long chat gets compacted or you start a new one, try asking your assistan
 
 The plugin saves short excerpts from your chats in a **local log**. Every so often, it asks the AI to turn the moments worth keeping into **memoir entries**. Both files are Markdown, so you can open them anytime and add your side of the story.
 
+📖 [Appendix · How my three AI assistants got their own memoirs](docs/story.en.md)
+
 ## Choose your plugin
 
 Install only the version you need. Existing DSH installations can keep using the same repository URL and root directory.
