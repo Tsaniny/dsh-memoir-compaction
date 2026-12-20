@@ -453,9 +453,12 @@ function llmFromContext(ctx) {
   }
 }
 
-/** 和 compaction-basic 一样解析摘要路由：配置优先，其次最近一次请求，最后 agent.options。 */
-export function resolveOrganizeTarget(engine, agent) {
-  const latest = agent?.session?.requestHeader?.()?.config;
+/** 和 compaction-basic 一样解析摘要路由：配置优先，其次最近一次请求，最后 agent.options。
+ *  第二参可以是 agent（带 session），也可以是 session 本身（事件兜底只有 session）。 */
+export function resolveOrganizeTarget(engine, agentOrSession) {
+  const agent = agentOrSession && agentOrSession.session ? agentOrSession : undefined;
+  const session = agent?.session ?? agentOrSession;
+  const latest = session?.requestHeader?.()?.config;
   const config = engine?.config;
   const configured = typeof config?.summarizationProvider === 'string' && config.summarizationProvider.length > 0
     ? { provider: config.summarizationProvider, model: config.summarizationModel }
@@ -623,6 +626,11 @@ export function apply(ctx, rawConfig = {}) {
   const cfg = normalizeConfig(rawConfig);
   appendLog(cfg.logFile, 'plugin loaded; waiting for compaction service');
 
+  // 手动 /compact 时巡逻压缩插件会自己跑两遍摘要、不调用下层的 summarize，
+  // 所以 summarize 钩子拿不到整理用的 llm；事件兜底也要能拿到 llm 与路由。
+  let engineRef;
+  let serviceLlm = llmFromContext(ctx);
+
   try {
     ctx.inject(['compaction'], (scoped) => {
       try {
@@ -631,6 +639,8 @@ export function apply(ctx, rawConfig = {}) {
           appendLog(cfg.logFile, 'inject: compaction.summarize unavailable');
           return;
         }
+        engineRef = engine;
+        serviceLlm = llmFromContext(scoped) ?? llmFromContext(engine.ctx) ?? serviceLlm;
         if (engine.summarize.__dshMemoirSync === true) return;
         const originalSummarize = engine.summarize;
         const wrapped = async function summarize(input, agent, signal) {
@@ -638,7 +648,7 @@ export function apply(ctx, rawConfig = {}) {
             const session = agent && agent.session;
             if (session) {
               await syncMemoir(session, cfg, {
-                llm: llmFromContext(engine.ctx) ?? llmFromContext(scoped),
+                llm: llmFromContext(engine.ctx) ?? llmFromContext(scoped) ?? serviceLlm,
                 target: resolveOrganizeTarget(engine, agent),
                 signal,
               });
@@ -667,7 +677,11 @@ export function apply(ctx, rawConfig = {}) {
       try {
         if (!event || event.type !== 'compaction/start') return;
         logForSession(session, cfg, 'event: compaction/start; syncing');
-        void syncMemoir(session, cfg);
+        const target = resolveOrganizeTarget(engineRef, session);
+        if (!serviceLlm || !target) {
+          logForSession(session, cfg, `event: organize deps missing llm=${serviceLlm ? 'yes' : 'no'} target=${target ? 'yes' : 'no'}`);
+        }
+        void syncMemoir(session, cfg, { llm: serviceLlm, target });
       } catch {
         /* 兜底监听自身绝不抛错 */
       }

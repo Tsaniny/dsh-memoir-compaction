@@ -16,6 +16,7 @@ import {
   extractEntries,
   inScope,
   normalizeConfig,
+  resolveOrganizeTarget,
   resolvePaths,
   syncMemoir,
 } from '../index.js';
@@ -683,4 +684,39 @@ test('整理：新攒下的摘录全部进 prompt，不按字数截断，成功�
   assert.match(prompt, /第一轮的话/);
   assert.match(prompt, /我{7000}/);
   assert.match(readFileSync(pagePath(cfg), 'utf8'), /rounds=0 organized=\d+/);
+});
+
+test('事件兜底带 llm 与路由：手动 /compact 绕过 summarize 钩子时也能整理', async () => {
+  const { cfg } = makeTemp();
+  const memoirFile = join(cfg.memoirDir, '回忆录.md');
+  mkdirSync(cfg.memoirDir, { recursive: true });
+  writeFileSync(memoirFile, '# 回忆录\n\n旧章。\n', 'utf8');
+  const localCfg = { ...cfg, organizeEvery: 1 };
+  const seen = [];
+  const llm = {
+    async *stream(options) {
+      seen.push(options);
+      yield { type: 'text-delta', text: '这次压缩值得记。' };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    },
+  };
+  const engine = { config: {}, summarize: async () => 'original' };
+  const handlers = new Map();
+  const ctx = {
+    get(name) { return name === 'llm' ? llm : undefined; },
+    inject(deps, cb) { cb({ compaction: engine, get: (n) => (n === 'llm' ? llm : undefined), llm }); },
+    on(name, fn) { handlers.set(name, fn); },
+  };
+  apply(ctx, localCfg);
+  const session = new FakeSession([userMsg('以后记得提醒我喝水。'), assistantFinal('已经记下了。')]);
+  session.requestHeader = () => ({ config: { provider: 'p2', model: 'm2' } });
+  assert.deepEqual(resolveOrganizeTarget(engine, session), { provider: 'p2', model: 'm2' });
+  handlers.get('session/event')(session, { type: 'compaction/start' });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].provider, 'p2');
+  assert.equal(seen[0].model, 'm2');
+  assert.match(readFileSync(memoirFile, 'utf8'), /这次压缩值得记/);
+  assert.match(readFileSync(pagePath(cfg), 'utf8'), /rounds=0 organized=\d+/);
+  assert.equal(readFileSync(cfg.logFile, 'utf8').includes('deps missing'), false);
 });

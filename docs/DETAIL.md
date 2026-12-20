@@ -22,7 +22,7 @@
 - 整理取「上次整理之后」新追加的 `## … · 压缩前自动摘录` 段落（**全部、不截断**），连同回忆录正文全文（供参考语气与避免重复），组成一条 user 消息；用和压缩摘要相同的路由解析（配置的 summarization 路由 → 最近一次请求的路由 → `agent.options`）发一次不带工具的小请求。提示词让模型自己判断什么算重要、写几件（**不设件数上限**：重要的约定、共同经历、关系里的转折、值得记住的话），用正文第一人称与相近语气写，用摘录/正文主要语言输出；没有值得记的就输出 `NO_ENTRY`。
 - 输出先过 `cleanOrganizeOutput`：去代码块与标题行，丢掉命中 `PRIVATE` 的行，限制长度；空串或 `NO_ENTRY` 不写正文。通过后追加到正文末尾 `## <本地时间> · 自动整理` 一节，不改写旧章。
 - 成功后 `rounds` 归零、`organized` 记到当前续页正文长度；失败只记日志、保留 `rounds`，下次压缩再试，绝不阻断压缩。同一进程里多个会话的整理串行执行。
-- 只有在 `summarize` 钩子可用（插件在 compaction 隔离域）且拿得到模型路由时才会整理；只靠根级事件兜底时只同步续页，整理留到下次带路由的压缩再试。
+- 整理需要模型路由可用：优先 `summarize` 钩子（插件在 compaction 隔离域）；若压缩被别的插件接管、没走到这个钩子（例如手动 `/compact` 走两遍巡逻压缩），`session/event` 的 `compaction/start` 兜底也会带上插件域里的 llm 服务与 `session.requestHeader()` 的路由做整理。两处都拿不到 llm 或路由时才记 `organize: skipped no-llm`，保留 `rounds` 下次再试。
 
 ## 不会收的内容
 
@@ -50,7 +50,7 @@
 ## 安装与排查
 
 - 用 `plugin_manager` 的 `install_bundle` 安装本目录，或 Plugins → Add plugin 选本地目录，按提示重启 DSH。默认 bundle 挂载在根级，靠 `session/event` 的 `compaction/start` 同步；想严格在摘要前 `await` 写入，可把插件行加进 `preset-standard` 的 `compaction` 组（覆盖 preset 时需保留全部原配置）。
-- 日志里应有 `plugin loaded`、`installed: compaction/start listener attached`，每次压缩有 `event: compaction/start; syncing` 和 `appended … rounds=…` / `cursor-advanced` / `no-new-events` / `error …`；到点整理还有 `organize: written rounds=N chars=N` / `organize: no-entry` / `organize: nothing-new` / `organize: skipped no-llm` / `organize error …`。
+- 日志里应有 `plugin loaded`、`installed: compaction/start listener attached`，每次压缩有 `event: compaction/start; syncing` 和 `appended … rounds=…` / `cursor-advanced` / `no-new-events` / `error …`；到点整理还有 `organize: written rounds=N chars=N` / `organize: no-entry` / `organize: nothing-new` / `organize: skipped no-llm` / `organize error …`；事件兜底缺 llm 或路由时会记一行 `event: organize deps missing llm=yes/no target=yes/no`。
 - 续页正文可手改；保留最后一行游标注释。删除某会话的整份续页后，下次会从会话开头重挑（fork / rewind 从继承前缀之后）。
 - 停用：在 Plugins 里禁用/卸载，重启 DSH；或删除手工挂载的条目。插件不改原会话，已写续页可保留或删除。
 

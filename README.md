@@ -26,7 +26,7 @@ DSH 压缩上下文时，旧对话会被摘要替换。这个插件在压缩发�
 - 整理把「上次整理之后」新攒下的摘录段落（`## … · 压缩前自动摘录` 的列表行，**全部、不截断**）与回忆录正文全文（供参考语气与避免重复）组成一条 user 消息，用和压缩摘要相同的路由解析（配置的 summarization 路由 → 最近一次请求的路由 → `agent.options`）发一次不带工具的小请求。提示词让模型自己判断什么算重要、写几件（**不设件数上限**：重要的约定、共同经历、关系里的转折、值得记住的话），用正文第一人称与相近语气写，用摘录/正文主要语言输出；没有值得记的就输出 `NO_ENTRY`。
 - 输出先过 `cleanOrganizeOutput`：去代码块与标题行，丢掉命中 `PRIVATE`（密钥、路径、URL、代码符号、长数字等）的行，限制长度；空串或 `NO_ENTRY` 不写正文。通过后追加到回忆录正文末尾：`## <本地时间> · 自动整理` 一节，不改写旧章。
 - 成功后 `rounds` 归零、`organized` 记到当前续页正文长度；失败（模型报错、被取消、路由不可用、写文件失败）只记日志、保留 `rounds`，下次压缩再试，**绝不阻断压缩**。同一进程里多个会话的整理串行执行。
-- 整理只会在 `summarize` 钩子可用（插件在 compaction 隔离域）且拿得到模型路由时发生；只靠根级事件兜底时只同步续页，整理留到下次带路由的压缩再试。
+- 整理需要模型路由可用：优先 `summarize` 钩子（插件在 compaction 隔离域）；若压缩被别的插件接管、没走到这个钩子（例如手动 `/compact` 走两遍巡逻压缩），`session/event` 的 `compaction/start` 兜底也会带上插件域里的 llm 服务与 `session.requestHeader()` 的路由做整理。两处都拿不到 llm 或路由时才记 `organize: skipped no-llm`，保留 `rounds` 下次再试。
 
 ## 安装
 
@@ -44,7 +44,7 @@ DSH 压缩上下文时，旧对话会被摘要替换。这个插件在压缩发�
       name: "file:///E:/tools/dsh-memoir-compaction/index.js"
 ```
 
-然后重启 DSH。这个根级挂载走 `session/event` 的 `compaction/start` 兜底同步。
+然后重启 DSH。这个根级挂载走 `session/event` 的 `compaction/start` 兜底同步，整理同样可用（事件回调带插件域里的 llm 服务与会话最近一次请求的路由）。
 
 ### 进阶挂载（可选）
 
@@ -141,7 +141,7 @@ DSH 压缩上下文时，旧对话会被摘要替换。这个插件在压缩发�
 - 默认日志：`<工作区>/回忆录/memoir-compaction.log`（或你配置的 `logFile`）。
 - 加载成功会有 `plugin loaded; waiting for compaction service` 与 `installed: compaction/start listener attached`；进入 compaction 隔离域时还会有 `installed: summarize hook attached`。
 - 每次压缩应有一行：`event: compaction/start; syncing`，随后是 `appended cursor=… lines=… pending=… rounds=…`、`cursor-advanced`、`no-new-events` 或 `error …`。
-- 到点整理时还有：`organize: written rounds=N chars=N`、`organize: no-entry`、`organize: nothing-new`、`organize: skipped no-llm` 或 `organize error …`。
+- 到点整理时还有：`organize: written rounds=N chars=N`、`organize: no-entry`、`organize: nothing-new`、`organize: skipped no-llm` 或 `organize error …`。若事件兜底拿不到 llm 或路由，会多一行 `event: organize deps missing llm=yes/no target=yes/no` 便于定位。
 - 没有日志：先确认插件已安装并在 Plugins 里启用，然后重启 DSH。
 - `no-new-events` / `cursor-advanced`：没有新事件或没有合格短句，属正常。
 - `error`：看具体错误；常见是 `memoirDir` 被一个普通文件占住或文件无写权限。
@@ -152,7 +152,7 @@ DSH 压缩上下文时，旧对话会被摘要替换。这个插件在压缩发�
 node --test test/memoir.test.mjs
 ```
 
-15 项测试覆盖摘句与敏感过滤、消息筛选、配对与上限、增量游标/pending/去重、作用域、默认零配置、手写页保护、`summarize` 钩子先同步后原方法、失败不阻断压缩、事件兜底、配置归一化，以及每 N 次压缩的自动整理（追加正文、rounds 归零、未到不调模型、NO_ENTRY/敏感输出不写、失败重试、`organizeEvery: 0` 关闭、旧版游标注释兼容）。
+18 项测试覆盖摘句与敏感过滤、消息筛选、配对与上限、增量游标/pending/去重、作用域、默认零配置、手写页保护、`summarize` 钩子先同步后原方法、失败不阻断压缩、事件兜底、配置归一化，以及每 N 次压缩的自动整理（追加正文、rounds 归零、未到不调模型、NO_ENTRY/敏感输出不写、失败重试、`organizeEvery: 0` 关闭、旧版游标注释兼容、事件兜底带 llm 与路由时也能整理）。
 
 ## 目录
 
