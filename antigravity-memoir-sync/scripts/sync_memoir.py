@@ -74,8 +74,16 @@ def load_config(config_path_override: str | None = None) -> dict[str, Any]:
 
 
 OPT_OUT = re.compile(
-    r"(?:别|不要|不用|不许|请勿|勿|不想).{0,12}(?:记|存|写入|写进|收录|留档|记录|保存)|"
-    r"不记|保密|不写进|忘掉|忘记|forget\s+this|off\s+the\s+record|"
+    # Keep negation and the recording verb in one clause. “别忘记” is a reminder.
+    r"(?:别|不要|不用|不许|请勿|勿|不想)(?!\s*忘)[^，。！？；、：,\r\n.!?;:]{0,8}"
+    r"(?:(?<!忘)记(?:录|下|进|入|到|住|这|那|它|了|我的)|写进|写入|收录|留档|保存|"
+    r"存(?:档|进|入|到|下|这|那|它|了|我的)|(?<!忘)[记存][哦呀吧啦哈啊呢]?(?=$|[，。！？；、：,\s.!?;:]))|"
+    r"不记(?:录|下|进|入|了|这|那|(?=$|[，。！？；、：,\s.!?;:]))|不写进|保密|"
+    # “忘了” alone often describes an everyday lapse, not a request to omit a turn.
+    r"(?<![别勿要用许想])(?:忘掉|(?<!我)忘了)(?:这|那|刚才|上面|前面)"
+    r"(?:的|这|那)?(?:句|段|条|些|内容|消息|对话|件事|话)|"
+    r"把(?:这|那|刚才|上面|前面)[^，。！？；、：,\r\n.!?;:]{0,8}(?:忘掉|忘了)|"
+    r"forget\s+this|off\s+the\s+record|"
     r"\b(?:do\s+not|don['’]?t|never|please\s+avoid)\s+(?:ever\s+)?"
     r"(?:save|remember|record|log|store|archive|keep|write(?:\s+(?:this|it|that))?\s+down|memorize|retain)\b|"
     r"\bkeep\s+(?:this|it|that)\s+(?:private|confidential|secret)\b",
@@ -199,7 +207,6 @@ def load_state(state_path: Path) -> dict[str, Any]:
             "compactions_since_curate": 0,
             "last_curated_time": "",
             "last_curated_auto_bytes": 0,
-            "last_prompted_count": 0,
         },
     }
     if not state_path.is_file():
@@ -516,7 +523,6 @@ def mark_curated(cfg, workspace_path, through=None):
                 "acknowledged": target,
                 "compactions_since_curate": total - target,
                 "last_curated_time": now_dt(cfg).isoformat(),
-                "last_prompted_count": 0,
             }
             auto = directory / cfg["autoFileName"]
             if target == total and auto.is_file():

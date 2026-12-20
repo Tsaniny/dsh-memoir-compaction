@@ -137,6 +137,77 @@ class TestSync(unittest.TestCase):
         self.assertIn("café ☕", auto)
         self.assertIn("中文", auto)
 
+    def test_everyday_chinese_keeps_turns_and_review_reminder(self):
+        everyday = (
+            "我忘记带钥匙了",
+            "别忘记吃饭呀",
+            "我不记得上次放在哪了",
+            "我不记得了",
+            "不用急，记得早点睡",
+            "别忘记了",
+            "别忘了这件事",
+            "我忘了带伞",
+            "不要忘记保存草稿",
+            "我不想忘记这趟旅行",
+            "别担心，记录已经恢复了",
+            "不用等我。记下今天的好消息吧",
+            "我忘了刚才说了什么",
+            "别忘记保存文件",
+            "请记得早点睡",
+            "我忘了这段歌词",
+            "不要忘掉这段旅程",
+        )
+        rows = [row for i, text in enumerate(everyday) for row in turn(text, f"正常回答 {i}。")]
+        self.write(*rows, *([CP] * 5))
+        self.call(payload=self.payload(hookEventName="Stop"))
+        data = self.log.read_text(encoding="utf8") if self.log.exists() else ""
+        for i, text in enumerate(everyday):
+            with self.subTest(text=text):
+                self.assertIn(text, data)
+                self.assertIn(f"正常回答 {i}。", data)
+                self.assertIn("injectSteps", self.call(payload=self.payload(lastUserInput=text)))
+
+    def test_chinese_opt_out_skips_both_messages_and_review(self):
+        private = (
+            "别记",
+            "别记了",
+            "不要记这段",
+            "这段不要记住",
+            "请勿记录",
+            "不要记下",
+            "请别记进回忆录",
+            "不用记入",
+            "不要写进",
+            "不许写入",
+            "别收录",
+            "不想留档",
+            "请勿保存",
+            "别存这条",
+            "这句不记了",
+            "这段保密",
+            "忘掉这段",
+            "忘了刚才那句话",
+            "请把刚才那句忘掉",
+            "把上面那段忘了",
+            "请不要记住这句话",
+            "这件事别记哦",
+            "请别存到回忆录里",
+            "这句不记",
+            "请帮我忘掉这段",
+            "忘掉刚才的话",
+            "请别记我的地址",
+        )
+        rows = [row for i, text in enumerate(private) for row in turn(text, f"隐私答复 {i}。")]
+        self.write(*rows, *turn("正常内容", "正常回复"), *([CP] * 5))
+        self.call(payload=self.payload(hookEventName="Stop"))
+        log = self.log.read_text(encoding="utf8")
+        self.assertIn("正常回复", log)
+        for i, text in enumerate(private):
+            with self.subTest(text=text):
+                self.assertNotIn(text, log)
+                self.assertNotIn(f"隐私答复 {i}。", log)
+                self.assertEqual(self.call(payload=self.payload(lastUserInput=text)), {})
+
     def test_opt_out_resets_pair_even_after_pending_user(self):
         rows = turn("Keep this one.", "Original reply.")
         for opt in [
@@ -185,11 +256,13 @@ class TestSync(unittest.TestCase):
         prompt = self.call()
         self.assertIn("injectSteps", prompt)
         self.assertEqual(self.saved()["curation"]["compactions_since_curate"], 5)
+        self.assertNotIn("last_prompted_count", self.saved()["curation"])
         self.assertIn("injectSteps", self.call())
         self.assertEqual(self.log.read_text(encoding="utf8").count("café"), 1)
         self.call("--mark-curated", "--workspace", str(self.work))
         self.assertEqual(self.call(), {})
         self.assertEqual(self.saved()["curation"]["compactions_since_curate"], 0)
+        self.assertNotIn("last_prompted_count", self.saved()["curation"])
         self.write(*turn(), *([CP] * 6))
         self.assertEqual(self.call(), {})
         self.assertEqual(self.saved()["curation"]["compactions_since_curate"], 1)
