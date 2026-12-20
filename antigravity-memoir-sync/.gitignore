@@ -1,0 +1,11 @@
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Local personal overrides & sync state
+memoir.config.json
+.memoir_sync_state.json
+*.json.tmp
+
+# Optional local memoir output if testing inside this repo
+memoir/

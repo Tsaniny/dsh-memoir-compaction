@@ -1,0 +1,18 @@
+{
+  "memoirDir": "",
+  "autoFileName": "MEMOIR_AUTO.md",
+  "curatedFileName": "MEMOIR.md",
+  "stateFileName": ".memoir_sync_state.json",
+  "userLabel": "User",
+  "assistantLabel": "Assistant",
+  "preCompactTokenThreshold": 380000,
+  "periodicTurnThreshold": 10,
+  "curateEveryCompactions": 5,
+  "maxUserPreviewChars": 240,
+  "maxAssistantPreviewChars": 220,
+  "includeWorkspaces": [],
+  "excludeTitleKeywords": [],
+  "excludePathParts": [],
+  "timezoneOffsetHours": null,
+  "redactSecrets": true
+}

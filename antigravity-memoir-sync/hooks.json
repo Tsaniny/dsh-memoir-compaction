@@ -1,0 +1,18 @@
+{
+  "memoir-auto-sync": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python scripts/sync_memoir.py",
+        "timeout": 15
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python scripts/sync_memoir.py",
+        "timeout": 15
+      }
+    ]
+  }
+}

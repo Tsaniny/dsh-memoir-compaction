@@ -1,0 +1,11 @@
+{
+  "name": "memoir-sync",
+  "displayName": "Memoir Auto-Sync",
+  "description": "Automatically archive incremental conversation highlights to a memoir auto-log before context compaction, at compaction checkpoints, and at regular turn intervals.",
+  "version": "1.0.0",
+  "suggestedPrompts": [
+    "Sync my recent conversation turns to the memoir auto-log now",
+    "Distill highlights from MEMOIR_AUTO.md into MEMOIR.md",
+    "Check the current memoir auto-sync status and cursor"
+  ]
+}
