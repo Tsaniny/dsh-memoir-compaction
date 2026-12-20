@@ -1,10 +1,22 @@
-# Project Memoir · DSH / Codex / Antigravity
+<p align="center"><a href="README.md">简体中文</a> · <strong>English</strong></p>
 
-[简体中文](README.md) · **English**
+<h1 align="center">Give your AI assistant a memoir</h1>
 
-Keep project decisions close at hand when a long chat gets compacted or you start a new one. These plugins save short excerpts locally and periodically help turn the useful ones into a Markdown memoir you can read and edit.
+<p align="center">A place to remember the little moments you share.</p>
 
-For example, you might say, “Ship CSV export first. Wait for the customer to confirm the column names before adding Excel.” The log can preserve the original wording. The memoir can record the decision and the open question. In a new chat, ask your assistant to read the memoir and check whether the requirements have changed.
+![At sunset, a purple-haired catgirl giggles as a silver-haired dragon girl writes in the memoir and a blue-haired whale maid launches Blueberry. The first paper plane is still in the teacup.](docs/blueberry.webp)
+
+<p align="center">Setup guides　<a href="docs/DSH.en.md">DSH</a>　·　<a href="codex-memoir/README.en.md">Codex</a>　·　<a href="antigravity-memoir-sync/README.en.md">Antigravity</a></p>
+
+When a long chat gets compacted or you start a new one, try asking your assistant, “Could you look through our memoir? Do you remember Blueberry?”
+
+> **June 12 · Blueberry takes flight**　｜　Sample entry
+>
+> Today you taught me to fold paper planes. The first one nosedived into your tea. You laughed so hard you nearly crumpled the second one.
+>
+> The second was blueberry blue. It sailed across the desk and caught the evening breeze out the window. “Quick, write that down,” you said. “Blueberry's first flight was a success!”
+
+The plugin saves short excerpts from your chats in a **local log**. Every so often, it asks the AI to turn the moments worth keeping into **memoir entries**. Both files are Markdown, so you can open them anytime and add your side of the story.
 
 ## Choose your plugin
 
