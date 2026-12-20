@@ -1,0 +1,482 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import {
+  DEFAULTS,
+  OUTCOME,
+  PREFERENCE,
+  apply,
+  collectHighlights,
+  excerpt,
+  extractEntries,
+  inScope,
+  normalizeConfig,
+  resolvePaths,
+  syncMemoir,
+} from '../index.js';
+
+const WORKSPACE = 'C:\\work\\demo';
+let uidCounter = 0;
+function nextId() {
+  uidCounter += 1;
+  return `msg-${uidCounter}`;
+}
+
+function userMsg(text) {
+  return {
+    type: 'user/message',
+    data: { role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' }, id: nextId() },
+  };
+}
+
+function userRaw(content, sourceKind = 'user') {
+  return {
+    type: 'user/message',
+    data: { role: 'user', content, source: { kind: sourceKind }, id: nextId() },
+  };
+}
+
+function toolCallMsg() {
+  return {
+    type: 'assistant/message',
+    data: {
+      message: {
+        role: 'assistant',
+        content: [
+          { type: 'reasoning', text: '先查一下文件。' },
+          { type: 'tool-call', id: 'call-1', name: 'read', arguments: '{}' },
+        ],
+        source: { kind: 'model', provider: 'p', model: 'm' },
+        id: nextId(),
+      },
+    },
+  };
+}
+
+function assistantFinal(text, extraBlocks = []) {
+  return {
+    type: 'assistant/message',
+    data: {
+      message: {
+        role: 'assistant',
+        content: [{ type: 'reasoning', text: '想一想。' }, { type: 'text', text }, ...extraBlocks],
+        source: { kind: 'model', provider: 'p', model: 'm' },
+        id: nextId(),
+      },
+    },
+  };
+}
+
+class FakeSession {
+  constructor(events, options = {}) {
+    this.id = options.id ?? 'session-test-0001';
+    this.header = { cwd: options.cwd ?? WORKSPACE, ...(options.origin ? { origin: options.origin } : {}) };
+    this.inheritedEventCount = options.inheritedEventCount ?? 0;
+    this.events = [];
+    this.seq = 0;
+    for (const ev of events) this.push(ev);
+  }
+
+  push(ev) {
+    const full = { ...ev, seq: this.events.length };
+    this.events.push(full);
+    this.seq = this.events.length;
+    return full;
+  }
+
+  async readEvents(from = 0, to = this.events.length) {
+    return this.events.filter((ev) => ev.seq >= from && ev.seq < to);
+  }
+
+  deriveEventMessage(ev) {
+    if (ev.type === 'user/message') return ev.data;
+    if (ev.type === 'assistant/message') return ev.data.message;
+    return null;
+  }
+}
+
+function makeTemp() {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-memoir-test-'));
+  return {
+    dir,
+    cfg: {
+      workspace: WORKSPACE,
+      memoirDir: join(dir, '回忆录'),
+      logFile: join(dir, 'logs', 'memoir.log'),
+    },
+  };
+}
+
+function pagePath(cfg, id = 'session-test-0001') {
+  return join(cfg.memoirDir, '续页', `${id}.md`);
+}
+
+test('excerpt: 取合格短句、偏好句优先、过滤敏感与过长消息', () => {
+  assert.equal(
+    excerpt('那你记得以后在压缩前同步一下回忆录哦。', PREFERENCE),
+    '那你记得以后在压缩前同步一下回忆录哦。',
+  );
+  assert.equal(excerpt('今天天气不错。记得以后别再熬太晚了。', PREFERENCE), '记得以后别再熬太晚了。');
+  assert.equal(excerpt('唉。已经弄好了。', OUTCOME), '已经弄好了。');
+  // 敏感 / 代码 / 路径整条丢
+  for (const bad of [
+    '路径在 C:\\work\\demo 里。',
+    '去 https://example.com 看看。',
+    '看 `foo()` 这个。',
+    '我的 sk-abcdefghijklmnopqrstuvwxyz 用这个。',
+    '这里填 tvly-dev-abc 就行。',
+    '电话是 13800138000。',
+    '直接写进 <script> 里。',
+    '把 abcdefghijklmnopqrstuvwxyz 改掉。',
+    '这句别记。',
+    '不要写进回忆录。',
+    '我不想忘记这件事。',
+    '这件事要保密。',
+  ]) {
+    assert.equal(excerpt(bad, PREFERENCE), '', `应过滤：${bad}`);
+  }
+  // 太短或太长的句子
+  assert.equal(excerpt('短。', PREFERENCE), '');
+  assert.equal(excerpt(`${'今'.repeat(120)}。`, PREFERENCE), '');
+  // 超长整条消息
+  assert.equal(excerpt(`${'好'.repeat(1801)}。`, PREFERENCE), '');
+  // 非字符串
+  assert.equal(excerpt(null, PREFERENCE), '');
+  assert.equal(excerpt('', PREFERENCE), '');
+});
+
+test('extractEntries: 只取真人 user/message 与纯文本最终 assistant/message', () => {
+  const session = new FakeSession([]);
+  const events = [
+    userMsg('以后记得提醒我喝水。'),
+    toolCallMsg(),
+    assistantFinal('已经记下了，下次给你倒一杯。'),
+    userRaw([{ type: 'text', text: '带图片的消息。' }, { type: 'image', source: 'x' }]),
+    userRaw([{ type: 'text', text: '这是插件注入的。' }], 'plugin'),
+    userRaw([{ type: 'text', text: '这是审批提示。' }], 'user-approval'),
+    assistantFinal('最终答复里带图也不行。', [{ type: 'image', source: 'x' }]),
+    assistantFinal('已经做好了。'),
+  ];
+  const entries = extractEntries(session, events);
+  assert.deepEqual(
+    entries.map((e) => [e.role, e.kind]),
+    [
+      ['你', 'user'],
+      ['助手', 'assistant'],
+      ['助手', 'assistant'],
+    ],
+  );
+  assert.equal(entries[0].text, '以后记得提醒我喝水。');
+  assert.equal(entries[1].text, '已经记下了，下次给你倒一杯。');
+  assert.equal(entries[2].text, '已经做好了。');
+});
+
+test('collectHighlights: 你→最终答复配对、拒记跳过、去重、待答状态', () => {
+  const entries1 = [
+    { role: '你', kind: 'user', text: '以后别再熬夜了哦。' },
+    { role: '助手', kind: 'assistant', text: '行吧，已经记下了。' },
+    { role: '你', kind: 'user', text: '那下次提醒我。' },
+  ];
+  const first = collectHighlights(entries1, false);
+  assert.deepEqual(first.lines, [
+    ['你', '以后别再熬夜了哦。'],
+    ['助手', '行吧，已经记下了。'],
+    ['你', '那下次提醒我。'],
+  ]);
+  assert.equal(first.pending, true);
+
+  const second = collectHighlights([{ role: '助手', kind: 'assistant', text: '已经提醒过了。' }], first.pending);
+  assert.deepEqual(second.lines, [['助手', '已经提醒过了。']]);
+  assert.equal(second.pending, false);
+
+  // 用户说别记：该条与紧接着的答复都不收
+  const refused = collectHighlights([
+    { role: '你', kind: 'user', text: '这句别记。' },
+    { role: '助手', kind: 'assistant', text: '好的，已经忘了。' },
+  ], false);
+  assert.deepEqual(refused.lines, []);
+  assert.equal(refused.pending, false);
+
+  // 用户那条不合格（含路径）→ 紧接着的答复也不收
+  const blocked = collectHighlights([
+    { role: '你', kind: 'user', text: '看看 C:\\x 吧。' },
+    { role: '助手', kind: 'assistant', text: '已经看过了。' },
+  ], false);
+  assert.deepEqual(blocked.lines, []);
+  assert.equal(blocked.pending, false);
+
+  // 重复句只留一次
+  const repeated = collectHighlights([
+    { role: '你', kind: 'user', text: '你好呀，在吗？' },
+    { role: '助手', kind: 'assistant', text: '已经在了。' },
+    { role: '你', kind: 'user', text: '你好呀，在吗？' },
+  ], false);
+  assert.equal(repeated.lines.filter(([, t]) => t === '你好呀，在吗？').length, 1);
+});
+
+test('collectHighlights: 近期 8 句 + 更早偏好句最多 4 条', () => {
+  const entries = [
+    { role: '你', kind: 'user', text: '以后记得提醒我喝水。' },
+    { role: '助手', kind: 'assistant', text: '已经记下了。' },
+    { role: '你', kind: 'user', text: '今天天气真不错。' },
+    { role: '助手', kind: 'assistant', text: '已经看到了。' },
+    { role: '你', kind: 'user', text: '再说一点别的吧。' },
+    { role: '助手', kind: 'assistant', text: '已经完成了。' },
+  ];
+  const result = collectHighlights(entries, false, { maxRecent: 2, maxEarly: 1 });
+  assert.deepEqual(result.lines, [
+    ['你', '以后记得提醒我喝水。'],
+    ['你', '再说一点别的吧。'],
+    ['助手', '已经完成了。'],
+  ]);
+  assert.equal(result.pending, false);
+});
+
+test('同步续页：写入、游标推进、无新事件不重复、中途压缩等答复', async () => {
+  const { cfg } = makeTemp();
+  const session = new FakeSession([
+    userMsg('以后记得提醒我喝水。'),
+    assistantFinal('已经记下了。'),
+  ]);
+
+  const first = await syncMemoir(session, cfg);
+  assert.equal(first.status, 'appended');
+  assert.equal(first.lines, 2);
+  const page = pagePath(cfg);
+  assert.equal(existsSync(page), true);
+  const text1 = readFileSync(page, 'utf8');
+  assert.match(text1, /^# 自动续页/);
+  assert.match(text1, /- \*\*你\*\*　以后记得提醒我喝水。/);
+  assert.match(text1, /- \*\*助手\*\*　已经记下了。/);
+  assert.match(text1, /<!-- cursor=2 pending=0 -->\n$/);
+
+  // 无新事件：完全不动文件
+  const mtimeBefore = statSync(page).mtimeMs;
+  const again = await syncMemoir(session, cfg);
+  assert.equal(again.status, 'no-new-events');
+  assert.equal(readFileSync(page, 'utf8'), text1);
+  assert.equal(statSync(page).mtimeMs, mtimeBefore);
+
+  // 新 user 句，还没有最终答复 → pending=1
+  session.push(userMsg('下次我们去看海吧。'));
+  const second = await syncMemoir(session, cfg);
+  assert.equal(second.status, 'appended');
+  assert.equal(second.pending, true);
+  const text2 = readFileSync(page, 'utf8');
+  assert.match(text2, /下次我们去看海吧。/);
+  assert.match(text2, /cursor=3 pending=1/);
+
+  // 工具中间轮不算最终答复，pending 保持；只有游标前移，没有新段落
+  session.push(toolCallMsg());
+  const mid = await syncMemoir(session, cfg);
+  assert.equal(mid.status, 'cursor-advanced');
+  assert.equal(mid.lines, 0);
+  assert.equal(mid.pending, true);
+  const text3 = readFileSync(page, 'utf8');
+  assert.match(text3, /cursor=4 pending=1/);
+
+  // 最终答复出现 → 接上，不重复抄 user 句
+  session.push(assistantFinal('已经想好了，到时候提醒你。'));
+  const third = await syncMemoir(session, cfg);
+  assert.equal(third.pending, false);
+  const text4 = readFileSync(page, 'utf8');
+  assert.match(text4, /- \*\*助手\*\*　已经想好了，到时候提醒你。/);
+  assert.match(text4, /cursor=5 pending=0/);
+  assert.equal((text4.match(/下次我们去看海吧。/g) || []).length, 1);
+
+  const log = readFileSync(cfg.logFile, 'utf8');
+  assert.match(log, /appended cursor=2 end=2 lines=2 pending=0/);
+  assert.match(log, /no-new-events cursor=2/);
+});
+
+test('作用域：只认配置工作区的普通主会话；跳过其他工作区、子代理、侧对话与继承前缀', async () => {
+  const { cfg } = makeTemp();
+  const sample = [userMsg('以后记得提醒我。'), assistantFinal('已经记下了。')];
+
+  const other = new FakeSession(sample, { id: 'session-other-1', cwd: 'C:\\work\\elsewhere' });
+  assert.deepEqual(await syncMemoir(other, cfg), { status: 'skipped', why: 'other-workspace' });
+  assert.equal(existsSync(join(cfg.memoirDir, '续页')), false);
+
+  const sub = new FakeSession(sample, { id: 'session-sub-1', origin: 'subagent' });
+  assert.equal((await syncMemoir(sub, cfg)).why, 'origin-subagent');
+
+  const side = new FakeSession(sample, { id: 'session-side-1', origin: 'side' });
+  assert.equal((await syncMemoir(side, cfg)).why, 'origin-side');
+
+  const badId = new FakeSession(sample, { id: '../evil' });
+  assert.equal((await syncMemoir(badId, cfg)).why, 'bad-session-id');
+
+  const rewind = new FakeSession(sample, { id: 'session-rewind-1', origin: 'rewind' });
+  assert.equal((await syncMemoir(rewind, cfg)).status, 'appended');
+  assert.equal(existsSync(pagePath(cfg, 'session-rewind-1')), true);
+
+  // 普通 fork：继承前缀不重抄，从 inheritedEventCount 之后开始
+  const fork = new FakeSession([
+    userMsg('旧会话里的话以后记得。'),
+    assistantFinal('已经记下了。'),
+    userMsg('新会话里的第一句。'),
+    assistantFinal('已经完成了。'),
+  ], { id: 'session-fork-1', inheritedEventCount: 2 });
+  await syncMemoir(fork, cfg);
+  const forkText = readFileSync(pagePath(cfg, 'session-fork-1'), 'utf8');
+  assert.equal(forkText.includes('旧会话里的话'), false);
+  assert.match(forkText, /新会话里的第一句。/);
+  assert.match(forkText, /已经完成了。/);
+  assert.match(forkText, /cursor=4 pending=0/);
+});
+
+test('默认设置：不写任何配置也能用（写到 cwd/回忆录，称呼默认为 你 / 助手）', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-memoir-default-'));
+  const cwd = join(dir, 'proj');
+  const session = new FakeSession(
+    [userMsg('以后记得提醒我喝水。'), assistantFinal('已经记下了。')],
+    { id: 'session-default-1', cwd },
+  );
+  assert.deepEqual(normalizeConfig({}), {
+    ...DEFAULTS,
+    workspace: '',
+    memoirDir: '',
+    logFile: '',
+    userLabel: '你',
+    assistantLabel: '助手',
+  });
+  assert.deepEqual(resolvePaths(session, {}), {
+    memoirDir: join(cwd, '回忆录'),
+    logFile: join(cwd, '回忆录', 'memoir-compaction.log'),
+  });
+
+  const result = await syncMemoir(session, {});
+  assert.equal(result.status, 'appended');
+  const page = join(cwd, '回忆录', '续页', 'session-default-1.md');
+  assert.equal(existsSync(page), true);
+  const text = readFileSync(page, 'utf8');
+  assert.match(text, /- \*\*你\*\*　以后记得提醒我喝水。/);
+  assert.match(text, /- \*\*助手\*\*　已经记下了。/);
+  assert.match(text, /<!-- cursor=2 pending=0 -->\n$/);
+  assert.match(readFileSync(join(cwd, '回忆录', 'memoir-compaction.log'), 'utf8'), /appended cursor=2/);
+
+  // 自定义称呼 / 相对 memoirDir 也生效
+  const custom = await syncMemoir(new FakeSession([
+    userMsg('以后记得提醒我喝水。'),
+    assistantFinal('已经记下了。'),
+  ], { id: 'session-custom-1', cwd }), { memoirDir: 'notes', userLabel: '主人', assistantLabel: '小助手' });
+  assert.equal(custom.status, 'appended');
+  const customText = readFileSync(join(cwd, 'notes', '续页', 'session-custom-1.md'), 'utf8');
+  assert.match(customText, /- \*\*主人\*\*　以后记得提醒我喝水。/);
+  assert.match(customText, /- \*\*小助手\*\*　已经记下了。/);
+});
+
+test('保护手写续页：缺少游标注释时不覆盖', async () => {
+  const { cfg } = makeTemp();
+  mkdirSync(join(cfg.memoirDir, '续页'), { recursive: true });
+  const page = pagePath(cfg);
+  writeFileSync(page, '# 我手写的\n\n这一页没有游标，插件不要动它。\n', 'utf8');
+  const session = new FakeSession([userMsg('以后记得提醒我。'), assistantFinal('已经记下了。')]);
+  const result = await syncMemoir(session, cfg);
+  assert.equal(result.status, 'error');
+  assert.match(readFileSync(page, 'utf8'), /这一页没有游标，插件不要动它。/);
+  assert.match(readFileSync(cfg.logFile, 'utf8'), /missing cursor marker/);
+});
+
+test('summarize 钩子：先同步再调用原方法；重装不重复包；失败不阻断压缩；事件兜底', async () => {
+  const { cfg } = makeTemp();
+  const calls = [];
+  const engine = {
+    async summarize(input, agent, signal) {
+      calls.push({ input, agent, signal });
+      return 'original-summary';
+    },
+  };
+  const handlers = new Map();
+  const ctx = {
+    inject(deps, cb) {
+      assert.deepEqual(deps, ['compaction']);
+      cb({ compaction: engine });
+    },
+    on(name, fn) {
+      handlers.set(name, fn);
+    },
+  };
+
+  apply(ctx, cfg);
+  assert.equal(engine.summarize.__dshMemoirSync, true);
+  const wrappedOnce = engine.summarize;
+
+  // 重装同一个 engine：不再叠一层
+  apply(ctx, cfg);
+  assert.equal(engine.summarize, wrappedOnce);
+
+  const session = new FakeSession([userMsg('以后记得提醒我喝水。'), assistantFinal('已经记下了。')]);
+  const ret = await engine.summarize({ messages: [] }, { session }, undefined);
+  assert.equal(ret, 'original-summary');
+  assert.equal(calls.length, 1);
+  assert.match(readFileSync(pagePath(cfg), 'utf8'), /以后记得提醒我喝水。/);
+
+  // compaction/start 兜底：即使 summarize 被其他插件抢先包走也能同步
+  session.push(userMsg('下次我们去看海吧。'));
+  session.push(assistantFinal('已经想好了，到时候提醒你。'));
+  const handler = handlers.get('session/event');
+  assert.equal(typeof handler, 'function');
+  handler(session, { type: 'compaction/start' });
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  const fallbackText = readFileSync(pagePath(cfg), 'utf8');
+  assert.match(fallbackText, /下次我们去看海吧。/);
+  assert.match(fallbackText, /已经想好了，到时候提醒你。/);
+  assert.match(fallbackText, /cursor=4 pending=0/);
+
+  // 无关事件不触发
+  session.push(userMsg('这轮不想写进去。'));
+  handler(session, { type: 'turn/end' });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(readFileSync(pagePath(cfg), 'utf8'), fallbackText);
+
+  // 同步失败（这里把回忆录目录指到一个普通文件上）：原 summarize 照样返回
+  const { dir } = makeTemp();
+  const blockedPath = join(dir, 'blocked-file');
+  writeFileSync(blockedPath, 'not a directory', 'utf8');
+  const sadCfg = { ...cfg, memoirDir: blockedPath };
+  const engine2 = {
+    async summarize() {
+      return 'still-works';
+    },
+  };
+  const ctx2 = {
+    inject(deps, cb) { cb({ compaction: engine2 }); },
+    on() {},
+  };
+  apply(ctx2, sadCfg);
+  const s2 = new FakeSession([userMsg('以后记得提醒我喝水。'), assistantFinal('已经记下了。')]);
+  assert.equal(await engine2.summarize({ messages: [] }, { session: s2 }, undefined), 'still-works');
+  assert.match(readFileSync(cfg.logFile, 'utf8'), /hook error|error/);
+});
+
+test('裸引擎（没有 compaction 服务 / 没有 summarize）不会抛错', () => {
+  const { cfg } = makeTemp();
+  assert.doesNotThrow(() => apply({ inject() {}, on() {} }, cfg));
+  assert.doesNotThrow(() => apply({
+    inject(deps, cb) { cb({}); },
+    on() {},
+  }, cfg));
+});
+
+test('inScope / normalizeConfig / resolvePaths 基本形状', () => {
+  const cfg = normalizeConfig({});
+  assert.equal(cfg.workspace, '');
+  assert.equal(cfg.maxRecent, 8);
+  assert.equal(cfg.maxEarly, 4);
+  assert.equal(cfg.userLabel, '你');
+  assert.equal(cfg.assistantLabel, '助手');
+  assert.equal(normalizeConfig({ maxRecent: 0, maxEarly: -1, maxMessageChars: 1 }).maxRecent, 1);
+  assert.equal(normalizeConfig({ maxRecent: 0, maxEarly: -1, maxMessageChars: 1 }).maxEarly, 0);
+  assert.equal(normalizeConfig({ maxRecent: 0, maxEarly: -1, maxMessageChars: 1 }).maxMessageChars, 200);
+  assert.equal(normalizeConfig({ userLabel: '', assistantLabel: 'x'.repeat(30) }).assistantLabel, '助手');
+
+  assert.equal(inScope({ id: 'session-a', header: { cwd: 'C:/work/demo' }, readEvents() {} }, cfg).ok, true);
+  assert.equal(inScope({ id: 'session-a', header: { cwd: 'C:\\work\\demo' }, readEvents() {} }, { workspace: 'c:/work/demo/' }).ok, true);
+  assert.equal(inScope({ id: 'session-a', header: { cwd: 'C:\\work\\other' }, readEvents() {} }, { workspace: WORKSPACE }).why, 'other-workspace');
+  assert.equal(inScope({ id: 'session-a', header: {}, readEvents() {} }, cfg).why, 'no-cwd');
+  assert.equal(inScope(null, cfg).ok, false);
+});

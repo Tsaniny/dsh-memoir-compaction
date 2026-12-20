@@ -1,0 +1,10 @@
+# dsh-memoir-compaction — 上下文压缩前的回忆录续页
+# 默认设置全在 index.js 的 DEFAULTS 里（不限工作区，写到每个工作区自己的
+# `<cwd>/回忆录/续页/`）。要限定工作区或改目录/称呼，在这里加 config：
+#   config:
+#     workspace: "D:\\my-project"
+#     memoirDir: "D:\\my-project\\回忆录"
+#     assistantLabel: "助手"
+- insert:
+    - id: memoir-compaction
+      name: '@local/dsh-memoir-compaction'

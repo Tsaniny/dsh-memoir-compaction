@@ -1,0 +1,8 @@
+node_modules/
+*.log
+*.tmp
+续页/
+回忆录/
+__pycache__/
+.DS_Store
+Thumbs.db

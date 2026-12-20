@@ -1,0 +1,33 @@
+{
+  "name": "@local/dsh-memoir-compaction",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "在 DSH 上下文压缩前，把会话里新出现的短句自动摘到回忆录续页。本地规则筛选，不外发。",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "locale",
+    "icon.svg",
+    "docs",
+    "templates",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "test": "node --test test/memoir.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

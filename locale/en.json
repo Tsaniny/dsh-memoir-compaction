@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Memoir margin notes",
+    "description": "Appends fresh conversational snippets to memoir margin notes before context compaction. Local rules only; nothing leaves your machine.",
+    "detail": "docs/DETAIL.md"
+  }
+}
