@@ -47,6 +47,8 @@ cd dsh-memoir-compaction
 
 **1.2.0 起提供三个工具**（只对插件作用范围内的会话生效；2026-12-30 在 DSH 0.4.0-rc.1 实机验证了 `memoir_status` 与 `memoir_search`，`memoir_organize` 仅单测待验）：`memoir_status` 查看续页游标 / rounds / 正文状态；`memoir_search` 按关键词在续页与正文里查行（只读）；`memoir_organize` 不等 `organizeEvery`，立刻把未整理的摘录交给模型整理进正文（会多调一次模型，没有新摘录时不写）。
 
+**1.3.0**：`memoir_organize` 整理前自动备份旧正文到 `<回忆录文件>.bak`（只留最近一份，可用 `backupBeforeOrganize: false` 关闭）；`memoir_search` 的命中带前后一行上下文（`before` / `after`）；`memoir_status` 增加上次自动整理时间 `last_organized_at`。
+
 ### Codex
 
 在仓库根目录运行，替换示例路径。第一行只预览变更。

@@ -47,6 +47,8 @@ export const DEFAULTS = Object.freeze({
   organizeEvery: 10,
   /** 整理调用（一次额外的小模型请求）的输出上限；条数不设限，由模型自己判断。 */
   organizeMaxTokens: 4000,
+  /** 往正文追加「自动整理」前，先把旧正文备份到 <回忆录文件>.bak（只保留最近一份）。 */
+  backupBeforeOrganize: true,
 });
 
 /** 偏好 / 约定类字眼：用户短句里有这些词的排前面。 */
@@ -89,6 +91,7 @@ export function normalizeConfig(raw) {
   const num = (value, fallback, low, high) => (typeof value === 'number' && Number.isFinite(value)
     ? Math.min(high, Math.max(low, Math.floor(value)))
     : fallback);
+  const bool = (value, fallback) => (typeof value === 'boolean' ? value : fallback);
   return {
     workspace: str(r.workspace, DEFAULTS.workspace),
     memoirDir: str(r.memoirDir, DEFAULTS.memoirDir),
@@ -103,6 +106,7 @@ export function normalizeConfig(raw) {
     maxSentenceChars: num(r.maxSentenceChars, DEFAULTS.maxSentenceChars, 20, 300),
     organizeEvery: num(r.organizeEvery, DEFAULTS.organizeEvery, 0, 100),
     organizeMaxTokens: num(r.organizeMaxTokens, DEFAULTS.organizeMaxTokens, 200, 4000),
+    backupBeforeOrganize: bool(r.backupBeforeOrganize, DEFAULTS.backupBeforeOrganize),
   };
 }
 
@@ -325,7 +329,9 @@ export function memoirStatus(session, rawConfig) {
   }
   const m = MARKER_RE.exec(page);
   const memoirExists = existsSync(paths.memoirFile);
-  const memoirChars = memoirExists ? readMemoirTail(paths.memoirFile, 0).length : 0;
+  const memoirText = memoirExists ? readMemoirTail(paths.memoirFile, 0) : '';
+  const memoirChars = memoirText.length;
+  const organizedMatches = [...memoirText.matchAll(/^## (\d{4}-\d\d-\d\d \d\d:\d\d) · 自动整理$/gm)];
   const rounds = m && m[3] !== undefined ? Number(m[3]) : 0;
   return {
     ok: true,
@@ -336,6 +342,8 @@ export function memoirStatus(session, rawConfig) {
     memoir_file: paths.memoirFile,
     memoir_exists: memoirExists,
     memoir_chars: memoirChars,
+    last_organized_at: organizedMatches.length > 0 ? organizedMatches[organizedMatches.length - 1][1] : null,
+    backup_before_organize: cfg.backupBeforeOrganize,
     cursor: m ? Number(m[1]) : null,
     pending: m ? m[2] === '1' : false,
     rounds,
@@ -373,7 +381,15 @@ export function searchMemoir(session, rawConfig, query, limit = 8) {
       if (!lines[i].toLowerCase().includes(lower)) continue;
       total += 1;
       if (matches.length < max) {
-        matches.push({ source, line: i + 1, text: lines[i].trim().slice(0, 400) });
+        const before = i > 0 ? lines[i - 1].trim().slice(0, 200) : '';
+        const after = i + 1 < lines.length ? lines[i + 1].trim().slice(0, 200) : '';
+        matches.push({
+          source,
+          line: i + 1,
+          text: lines[i].trim().slice(0, 400),
+          ...(before ? { before } : {}),
+          ...(after ? { after } : {}),
+        });
       }
     }
   }
@@ -544,10 +560,17 @@ export function cleanOrganizeOutput(raw, rawOptions) {
   return text.length > max ? text.slice(0, max).trim() : text;
 }
 
-/** 在回忆录正文末尾追加一节；不改写旧章。 */
-function appendMemoirSection(memoirFile, text, now = new Date()) {
+/** 在回忆录正文末尾追加一节；不改写旧章。备份旧正文到 <回忆录文件>.bak（只留最近一份）。 */
+function appendMemoirSection(memoirFile, text, now = new Date(), backup = false) {
   mkdirSync(dirname(memoirFile), { recursive: true });
   const old = existsSync(memoirFile) ? readFileSync(memoirFile, 'utf8') : '';
+  if (backup && old.length > 0) {
+    try {
+      writeFileSync(`${memoirFile}.bak`, old, 'utf8');
+    } catch {
+      /* 备份失败不阻断整理 */
+    }
+  }
   const lead = old.length === 0 || old.endsWith('\n\n') ? '' : (old.endsWith('\n') ? '\n' : '\n\n');
   const block = `${lead}---\n\n## ${formatLocalTime(now)} · 自动整理\n\n${text}\n`;
   atomicWrite(memoirFile, `${old}${block}`);
@@ -671,7 +694,7 @@ async function organizeIfDue(session, cfg, paths, deps, options = {}) {
       outcome = { status: 'no-entry', rounds: 0 };
       return;
     }
-    appendMemoirSection(cfg.memoirFile, text);
+    appendMemoirSection(cfg.memoirFile, text, new Date(), cfg.backupBeforeOrganize);
     reset();
     appendLog(paths.logFile, `${shortId(session.id)} organize: written rounds=${rounds} chars=${text.length}`);
     outcome = { status: 'written', rounds: 0, chars: text.length };

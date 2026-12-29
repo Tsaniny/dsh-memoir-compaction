@@ -47,6 +47,8 @@ In **Plugins → Add plugin**, select the repository root containing `package.js
 
 **Since 1.2.0, three DSH tools are available** for sessions in the plugin's scope (`memoir_status` and `memoir_search` were live-checked on DSH 0.4.0-rc.1 on 2026-12-30; `memoir_organize` is unit-tested only so far): `memoir_status` (read-only page cursor / rounds / memoir status), `memoir_search` (read-only keyword lookup in the page and memoir), and `memoir_organize` (curate unorganized excerpts immediately without waiting for `organizeEvery`; makes one extra model call and writes nothing when there are no new excerpts).
 
+**1.3.0**: `memoir_organize` backs up the previous memoir to `<memoir file>.bak` before appending (latest backup only; set `backupBeforeOrganize: false` to disable); `memoir_search` hits carry one line of `before` / `after` context; `memoir_status` adds `last_organized_at` (the time of the latest auto-curated section).
+
 ### Codex
 
 From the repository root, substitute your existing project directory below. The first command previews changes.
