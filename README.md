@@ -45,7 +45,7 @@ cd dsh-memoir-compaction
 
 **整理时会把筛选后的摘句和正文全文发送给选定模型。** 如只想在本机摘句，先把 `organizeEvery` 设为 `0`。[安装、模型配置与排错](docs/DSH.md)
 
-**1.2.0 起提供三个工具**（只对插件作用范围内的会话生效；单元测试覆盖，工具实机待重启后复测）：`memoir_status` 查看续页游标 / rounds / 正文状态；`memoir_search` 按关键词在续页与正文里查行（只读）；`memoir_organize` 不等 `organizeEvery`，立刻把未整理的摘录交给模型整理进正文（会多调一次模型，没有新摘录时不写）。
+**1.2.0 起提供三个工具**（只对插件作用范围内的会话生效；2026-12-30 在 DSH 0.4.0-rc.1 实机验证了 `memoir_status` 与 `memoir_search`，`memoir_organize` 仅单测待验）：`memoir_status` 查看续页游标 / rounds / 正文状态；`memoir_search` 按关键词在续页与正文里查行（只读）；`memoir_organize` 不等 `organizeEvery`，立刻把未整理的摘录交给模型整理进正文（会多调一次模型，没有新摘录时不写）。
 
 ### Codex
 
