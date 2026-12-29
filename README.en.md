@@ -45,6 +45,8 @@ In **Plugins → Add plugin**, select the repository root containing `package.js
 
 **Curation sends the filtered excerpts and the entire memoir to the selected model.** Set `organizeEvery` to `0` before use for local extraction only. [Installation, model settings and troubleshooting](docs/DSH.en.md)
 
+**Since 1.2.0, three DSH tools are available** for sessions in the plugin's scope (unit-tested; live check pending a DSH restart): `memoir_status` (read-only page cursor / rounds / memoir status), `memoir_search` (read-only keyword lookup in the page and memoir), and `memoir_organize` (curate unorganized excerpts immediately without waiting for `organizeEvery`; makes one extra model call and writes nothing when there are no new excerpts).
+
 ### Codex
 
 From the repository root, substitute your existing project directory below. The first command previews changes.

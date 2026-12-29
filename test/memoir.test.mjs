@@ -15,9 +15,11 @@ import {
   excerptSections,
   extractEntries,
   inScope,
+  memoirStatus,
   normalizeConfig,
   resolveOrganizeTarget,
   resolvePaths,
+  searchMemoir,
   syncMemoir,
 } from '../index.js';
 
@@ -398,6 +400,7 @@ test('summarize 钩子：先同步再调用原方法；重装不重复包；失�
   const ctx = {
     inject(deps, cb) {
       if (deps[0] === 'llm') return; // 这个测试只走 summarize 钩子
+      if (deps[0] === 'tools') return;
       assert.deepEqual(deps, ['compaction']);
       cb({ compaction: engine });
     },
@@ -758,4 +761,78 @@ test('根级实例：apply 时 llm 还没就绪、inject 也不回调，事件�
   assert.match(readFileSync(memoirFile, 'utf8'), /根级兜底也值得记/);
   assert.match(readFileSync(pagePath(cfg), 'utf8'), /rounds=0 organized=\d+/);
   assert.equal(readFileSync(cfg.logFile, 'utf8').includes('deps missing'), false);
+});
+test('memoir_status 读取游标与 rounds，并拒绝 out-of-scope 会话', async () => {
+  const { cfg } = makeTemp();
+  const session = new FakeSession([userMsg('以后记得提醒我喝水。'), assistantFinal('已经记下了。')]);
+  await syncMemoir(session, cfg);
+  const status = memoirStatus(session, cfg);
+  assert.equal(status.ok, true);
+  assert.equal(status.page_exists, true);
+  assert.equal(status.cursor, 2);
+  assert.equal(status.rounds, 1);
+  assert.equal(status.organize_every, 10);
+  assert.equal(status.organize_due, false);
+  const other = new FakeSession([], { cwd: 'C:\\work\\other' });
+  assert.equal(memoirStatus(other, cfg).ok, false);
+});
+
+test('memoir_search 在正文与续页里查找关键词并限制条数', async () => {
+  const { cfg } = makeTemp();
+  const session = new FakeSession([userMsg('以后记得提醒我喝水。'), assistantFinal('已经记下了。')]);
+  await syncMemoir(session, cfg);
+  mkdirSync(cfg.memoirDir, { recursive: true });
+  writeFileSync(cfg.memoirFile ?? join(cfg.memoirDir, '回忆录.md'), '# 回忆录\n\n记得那年看海。\n', 'utf8');
+  const r = searchMemoir(session, cfg, '记得');
+  assert.equal(r.ok, true);
+  assert.equal(r.total, 2);
+  assert.deepEqual(r.matches.map((m) => m.source).sort(), ['memoir', 'page']);
+  const limited = searchMemoir(session, cfg, '记得', 1);
+  assert.equal(limited.matches.length, 1);
+  assert.equal(limited.truncated, true);
+  assert.equal(searchMemoir(session, cfg, '   ').ok, false);
+});
+
+test('memoir tools：注册三个工具；memoir_organize 手动整理不等 rounds；status/search 可调用', async () => {
+  const { cfg } = makeTemp();
+  const llmCalls = [];
+  const llm = {
+    async *stream(options) {
+      llmCalls.push(options);
+      yield { type: 'text-delta', text: '那天你说要一起看海。' };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    },
+  };
+  const engine = {
+    config: { summarizationProvider: 'p', summarizationModel: 'm' },
+    async summarize() { return 's'; },
+  };
+  const tools = [];
+  const ctx = {
+    inject(deps, cb) {
+      if (deps[0] === 'llm') return cb({ get: (n) => (n === 'llm' ? llm : undefined), llm });
+      if (deps[0] === 'tools') return cb({ tools: { register(def) { tools.push(def); return () => {}; } } });
+      return cb({ compaction: engine });
+    },
+    on() {},
+    effect() {},
+  };
+  apply(ctx, { ...cfg, organizeEvery: 10 });
+  assert.deepEqual(tools.map((t) => t.name).sort(), ['memoir_organize', 'memoir_search', 'memoir_status']);
+  const session = new FakeSession([userMsg('以后记得提醒我喝水。'), assistantFinal('已经记下了。')]);
+  await syncMemoir(session, cfg);
+  const exec = { agent: { session }, signal: new AbortController().signal };
+  const organize = tools.find((t) => t.name === 'memoir_organize');
+  const res = JSON.parse(await organize.execute({}, exec));
+  assert.equal(res.ok, true);
+  assert.equal(res.status, 'written');
+  assert.match(readFileSync(cfg.memoirFile ?? join(cfg.memoirDir, '回忆录.md'), 'utf8'), /一起看海/);
+  assert.equal(llmCalls.length, 1);
+  const res2 = JSON.parse(await organize.execute({}, exec));
+  assert.equal(res2.status, 'nothing-new');
+  const status = JSON.parse(await tools.find((t) => t.name === 'memoir_status').execute({}, exec));
+  assert.equal(status.rounds, 0);
+  const search = JSON.parse(await tools.find((t) => t.name === 'memoir_search').execute({ query: '看海' }, exec));
+  assert.equal(search.ok, true);
+  assert.ok(search.total >= 1);
 });

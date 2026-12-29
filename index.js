@@ -310,6 +310,76 @@ function initialCursor(session) {
   return Number.isSafeInteger(inherited) && inherited > 0 ? inherited : 0;
 }
 
+/** 当前会话的续页状态（只读）：游标、rounds、正文是否存在。 */
+export function memoirStatus(session, rawConfig) {
+  const cfg = normalizeConfig(rawConfig);
+  const scope = inScope(session, cfg);
+  if (!scope.ok) return { ok: false, error: scope.why };
+  const paths = resolvePaths(session, cfg);
+  const pagePath = join(paths.memoirDir, '续页', `${session.id}.md`);
+  let page = '';
+  try {
+    if (existsSync(pagePath)) page = readFileSync(pagePath, 'utf8');
+  } catch {
+    /* 读不到就按不存在 */
+  }
+  const m = MARKER_RE.exec(page);
+  const memoirExists = existsSync(paths.memoirFile);
+  const memoirChars = memoirExists ? readMemoirTail(paths.memoirFile, 0).length : 0;
+  const rounds = m && m[3] !== undefined ? Number(m[3]) : 0;
+  return {
+    ok: true,
+    session_id: session.id,
+    page_file: pagePath,
+    page_exists: page.length > 0,
+    page_chars: page.length,
+    memoir_file: paths.memoirFile,
+    memoir_exists: memoirExists,
+    memoir_chars: memoirChars,
+    cursor: m ? Number(m[1]) : null,
+    pending: m ? m[2] === '1' : false,
+    rounds,
+    organized: m && m[4] !== undefined ? Number(m[4]) : 0,
+    organize_every: cfg.organizeEvery,
+    organize_due: cfg.organizeEvery > 0 && rounds >= cfg.organizeEvery,
+  };
+}
+
+/** 在当前会话的续页与回忆录正文里按行查找关键词（不区分大小写，只读）。 */
+export function searchMemoir(session, rawConfig, query, limit = 8) {
+  const cfg = normalizeConfig(rawConfig);
+  const scope = inScope(session, cfg);
+  if (!scope.ok) return { ok: false, error: scope.why };
+  const needle = typeof query === 'string' ? query.trim() : '';
+  if (needle.length === 0) return { ok: false, error: 'empty-query' };
+  const max = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 50) : 8;
+  const paths = resolvePaths(session, cfg);
+  const sources = [
+    ['memoir', paths.memoirFile],
+    ['page', join(paths.memoirDir, '续页', `${session.id}.md`)],
+  ];
+  const lower = needle.toLowerCase();
+  const matches = [];
+  let total = 0;
+  for (const [source, file] of sources) {
+    let text = '';
+    try {
+      text = existsSync(file) ? readFileSync(file, 'utf8') : '';
+    } catch {
+      continue;
+    }
+    const lines = text.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i += 1) {
+      if (!lines[i].toLowerCase().includes(lower)) continue;
+      total += 1;
+      if (matches.length < max) {
+        matches.push({ source, line: i + 1, text: lines[i].trim().slice(0, 400) });
+      }
+    }
+  }
+  return { ok: true, query: needle, total, matches, truncated: total > matches.length };
+}
+
 /**
  * 读 / 写一份续页。游标注释在文件末尾：<!-- cursor=<下一条要读的事件 seq> pending=<0|1> -->。
  * 没有游标注释的已有文件绝不覆盖（保留手写内容）；异常由调用方转成日志。
@@ -553,36 +623,40 @@ async function streamOrganize(llm, target, prompt, sessionId, maxTokens, signal)
 
 /** 同一进程里所有会话的整理串行执行，避免同时改写同一份回忆录正文。 */
 let organizeChain = Promise.resolve();
+/** 同一个 tools 注册表只注册一次（根级实例和 compaction 域实例可能都能看到 tools）。 */
+const toolHosts = new WeakSet();
 
 /**
  * 每 organizeEvery 次压缩后触发一次整理：把上次整理之后新攒下的摘录交给模型，
  * 挑出重要的事写进回忆录正文；成功后把 rounds 归零并记下 organized 偏移。
  * 失败只记日志、保留 rounds，下次压缩再试；绝不阻断压缩。
  */
-async function organizeIfDue(session, cfg, paths, deps) {
+async function organizeIfDue(session, cfg, paths, deps, options = {}) {
+  const force = options.force === true;
   const pagePath = join(paths.memoirDir, '续页', `${session.id}.md`);
   const old = existsSync(pagePath) ? readFileSync(pagePath, 'utf8') : '';
   const m = MARKER_RE.exec(old);
-  if (!m) return;
+  if (!m) return { status: 'no-page', rounds: 0 };
   const cursor = Number(m[1]);
   const pending = m[2] === '1';
   const rounds = m[3] !== undefined ? Number(m[3]) : 0;
   const organized = m[4] !== undefined ? Number(m[4]) : 0;
-  if (rounds < cfg.organizeEvery) return;
+  if (!force && rounds < cfg.organizeEvery) return { status: 'not-due', rounds };
   const { body, queue } = splitQueue(old.slice(0, m.index), organized);
   const fresh = excerptSections(body, queue);
   const reset = () => markPage(pagePath, { cursor, pending, rounds: 0, organized: body.length });
   if (fresh.length === 0) {
     reset();
     appendLog(paths.logFile, `${shortId(session.id)} organize: nothing-new rounds=${rounds}`);
-    return;
+    return { status: 'nothing-new', rounds: 0 };
   }
   const llm = deps && deps.llm;
   const target = deps && deps.target;
   if (!llm || typeof llm.stream !== 'function' || !target) {
     appendLog(paths.logFile, `${shortId(session.id)} organize: skipped no-llm rounds=${rounds}`);
-    return;
+    return { status: 'skipped', reason: 'no-llm', rounds };
   }
+  let outcome = { status: 'error', rounds };
   const job = organizeChain.then(async () => {
     const prompt = buildOrganizePrompt({
       excerptText: fresh,
@@ -594,11 +668,13 @@ async function organizeIfDue(session, cfg, paths, deps) {
     if (!text) {
       reset();
       appendLog(paths.logFile, `${shortId(session.id)} organize: no-entry rounds=${rounds}`);
+      outcome = { status: 'no-entry', rounds: 0 };
       return;
     }
     appendMemoirSection(cfg.memoirFile, text);
     reset();
     appendLog(paths.logFile, `${shortId(session.id)} organize: written rounds=${rounds} chars=${text.length}`);
+    outcome = { status: 'written', rounds: 0, chars: text.length };
   });
   organizeChain = job.catch(() => {});
   try {
@@ -606,7 +682,9 @@ async function organizeIfDue(session, cfg, paths, deps) {
   } catch (error) {
     const name = error instanceof Error ? error.name : 'Error';
     appendLog(paths.logFile, `${shortId(session.id)} organize error ${name}`);
+    outcome = { status: 'error', error: name, rounds };
   }
+  return outcome;
 }
 
 /**
@@ -764,5 +842,116 @@ export function apply(ctx, rawConfig = {}) {
   } catch (error) {
     const name = error instanceof Error ? error.name : 'Error';
     appendLog(cfg.logFile, `session listener registration failed ${name}`);
+  }
+
+  // 工具注册在根级实例（能看到 tools 服务的那个）。compaction 隔离域里若也能看到同一注册表，
+  // toolHosts 保证同一注册表只注册一次。
+  try {
+    ctx.inject(['tools'], (scoped) => {
+      const tools = scoped?.tools ?? (typeof scoped?.get === 'function' ? scoped.get('tools') : undefined);
+      if (!tools || typeof tools.register !== 'function' || toolHosts.has(tools)) return;
+      toolHosts.add(tools);
+      const callerSession = (exec) => (exec && exec.agent && exec.agent.session ? exec.agent.session : undefined);
+      const resolvedFor = (session) => {
+        const paths = resolvePaths(session, cfg);
+        return {
+          paths,
+          resolved: { ...cfg, memoirDir: paths.memoirDir, memoirFile: paths.memoirFile, logFile: paths.logFile },
+        };
+      };
+      const render = (_args, value) => [{ type: 'text', text: String(value) }];
+      const definitions = [
+        {
+          name: 'memoir_status',
+          description: '查看当前会话的回忆录续页状态（只读）：续页与正文路径是否存在与字数、游标 cursor、pending、已积累的 rounds、organize_every 和是否到期。仅对分配给回忆录插件的会话（本机是 Rolechat）有效。',
+          parameters: { type: 'object', properties: {} },
+          output: { schema: { type: 'string' }, render },
+          presentCall: () => ({
+            card: 'generic',
+            kind: 'other',
+            title: 'Memoir status',
+            content: [{ type: 'text', text: '查看回忆录续页状态' }],
+          }),
+          async execute(_args, exec) {
+            const session = callerSession(exec);
+            return JSON.stringify(memoirStatus(session, cfg));
+          },
+        },
+        {
+          name: 'memoir_search',
+          description: '在当前会话的回忆录正文与续页里按关键词查找相关行（只读、不区分大小写）。用来回忆旧事，避免整本读进上下文。仅对分配给回忆录插件的会话（本机是 Rolechat）有效。',
+          parameters: {
+            type: 'object',
+            properties: {
+              query: { type: 'string', description: '要查找的关键词。' },
+              limit: { type: 'number', description: '最多返回多少条匹配行（默认 8，最大 50）。' },
+            },
+            required: ['query'],
+          },
+          output: { schema: { type: 'string' }, render },
+          presentCall: (args) => ({
+            card: 'generic',
+            kind: 'other',
+            title: 'Search memoir',
+            rawInput: args?.query,
+            content: [{ type: 'text', text: String(args?.query ?? '') }],
+          }),
+          async execute(args, exec) {
+            const session = callerSession(exec);
+            const query = args && typeof args.query === 'string' ? args.query : '';
+            const limit = args && typeof args.limit === 'number' ? args.limit : undefined;
+            return JSON.stringify(searchMemoir(session, cfg, query, limit));
+          },
+        },
+        {
+          name: 'memoir_organize',
+          description: '立即把当前会话续页里尚未整理的摘录交给模型整理，追加到回忆录正文末尾（不等 organizeEvery 次压缩）。会调用一次模型、可能较慢；没有新摘录时不写。仅对分配给回忆录插件的会话（本机是 Rolechat）有效。',
+          parameters: { type: 'object', properties: {} },
+          output: { schema: { type: 'string' }, render },
+          presentCall: () => ({
+            card: 'generic',
+            kind: 'other',
+            title: 'Organize memoir now',
+            content: [{ type: 'text', text: '把续页新摘录整理进回忆录正文' }],
+          }),
+          timeoutMs: 300000,
+          async execute(_args, exec) {
+            const session = callerSession(exec);
+            const scope = inScope(session, cfg);
+            if (!scope.ok) return JSON.stringify({ ok: false, error: scope.why });
+            const { paths, resolved } = resolvedFor(session);
+            const result = await organizeIfDue(session, resolved, paths, {
+              llm: llmFromContext(ctx) ?? serviceLlm,
+              target: resolveOrganizeTarget(engineRef, session),
+              signal: exec && exec.signal,
+            }, { force: true });
+            return JSON.stringify({ ok: ['written', 'nothing-new', 'no-entry'].includes(result.status), ...result });
+          },
+        },
+      ];
+      const disposers = [];
+      try {
+        for (const definition of definitions) disposers.push(tools.register(definition));
+      } catch (error) {
+        for (const dispose of disposers) {
+          try { if (typeof dispose === 'function') dispose(); } catch { /* ignore */ }
+        }
+        toolHosts.delete(tools);
+        throw error;
+      }
+      const cleanup = () => {
+        for (const dispose of disposers) {
+          try { if (typeof dispose === 'function') dispose(); } catch { /* ignore */ }
+        }
+        toolHosts.delete(tools);
+      };
+      if (typeof scoped?.effect === 'function') {
+        try { scoped.effect(() => cleanup); } catch { /* 卸载清理失败不影响注册 */ }
+      }
+      appendLog(cfg.logFile, 'installed: memoir_status / memoir_search / memoir_organize tools');
+    });
+  } catch (error) {
+    const name = error instanceof Error ? error.name : 'Error';
+    appendLog(cfg.logFile, `inject tools registration failed ${name}`);
   }
 }
